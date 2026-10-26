@@ -8,7 +8,7 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification, NSWindow,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
@@ -116,6 +116,9 @@ pub struct ViewState {
     app_delegate: Retained<ApplicationDelegate>,
 
     cursor_state: RefCell<CursorState>,
+    /// When a mouse move last set the cursor again ([`WinitView::reapply_cursor`]), as an event
+    /// timestamp: seconds since the system started.
+    cursor_reapplied: Cell<f64>,
     ime_position: Cell<NSPoint>,
     ime_size: Cell<NSSize>,
     modifiers: Cell<Modifiers>,
@@ -828,6 +831,7 @@ declare_class!(
         #[method(mouseMoved:)]
         fn mouse_moved(&self, event: &NSEvent) {
             self.mouse_motion(event);
+            self.reapply_cursor(event);
         }
 
         #[method(mouseDragged:)]
@@ -1009,6 +1013,7 @@ impl WinitView {
         let this = mtm.alloc().set_ivars(ViewState {
             app_delegate: app_delegate.retain(),
             cursor_state: Default::default(),
+            cursor_reapplied: Default::default(),
             ime_position: Default::default(),
             ime_size: Default::default(),
             modifiers: Default::default(),
@@ -1432,6 +1437,60 @@ impl WinitView {
             state: button_state,
             button,
         });
+    }
+
+    /// Set the view's cursor again as the pointer moves over the view of the key window. The cursor
+    /// rect alone can leave another cursor showing: after Spotlight closes, macOS shows the arrow
+    /// over a window that hides the pointer, and keeps it while the pointer stays in the window,
+    /// though the window is key again and its cursor rect was reset. Setting the cursor when the
+    /// window becomes key is too early to fix it. Only moves over the view itself: the key window
+    /// gets moves from outside it too, and from over windows in front of it (an app's floating
+    /// panels, other apps' windows), and setting the cursor there would hide the pointer over them.
+    ///
+    /// The view's cursor can't be compared with `NSCursor::currentCursor` to skip the work: that
+    /// is the application's cursor, which still is the view's while the system shows its arrow.
+    fn reapply_cursor(&self, event: &NSEvent) {
+        // The least time between two re-sets, in seconds. A re-set asks the window server which
+        // window is frontmost at the pointer and sets the cursor (about 80 µs together), and mouse
+        // moves come at the display's rate or faster. The system's arrow can show for this long
+        // after the pointer starts to move.
+        const INTERVAL: f64 = 0.1;
+
+        let window = self.window();
+        if !window.isKeyWindow() {
+            return;
+        }
+        let now = unsafe { event.timestamp() };
+        let last = self.ivars().cursor_reapplied.get();
+        if now >= last && now - last < INTERVAL {
+            return;
+        }
+        let in_window = unsafe { event.locationInWindow() };
+        let point = self.convertPoint_fromView(in_window, None);
+        let bounds = self.bounds();
+        if point.x < bounds.origin.x
+            || point.y < bounds.origin.y
+            || point.x >= bounds.origin.x + bounds.size.width
+            || point.y >= bounds.origin.y + bounds.size.height
+        {
+            return;
+        }
+        self.ivars().cursor_reapplied.set(now);
+        let on_screen = unsafe { window.convertPointToScreen(in_window) };
+        let front = unsafe {
+            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                on_screen,
+                0,
+                MainThreadMarker::from(self),
+            )
+        };
+        if front != unsafe { window.windowNumber() } {
+            return;
+        }
+        let cursor_state = self.ivars().cursor_state.borrow();
+        let cursor =
+            if cursor_state.visible { cursor_state.cursor.clone() } else { invisible_cursor() };
+        unsafe { cursor.set() };
     }
 
     fn mouse_motion(&self, event: &NSEvent) {
