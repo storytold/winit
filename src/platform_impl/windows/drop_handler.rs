@@ -82,7 +82,7 @@ impl FileDropHandler {
         this: *mut IDropTarget,
         pDataObj: *const IDataObject,
         _grfKeyState: u32,
-        pt: *const POINTL,
+        pt: POINTL,
         pdwEffect: *mut u32,
     ) -> HRESULT {
         use crate::event::WindowEvent::HoveredFile;
@@ -97,7 +97,7 @@ impl FileDropHandler {
         };
         drop_handler.hovered_is_valid = hdrop.is_some();
         if drop_handler.hovered_is_valid {
-            drop_handler.send_file_drag_position(unsafe { pt.as_ref() });
+            drop_handler.send_file_drag_position(pt);
         }
         drop_handler.cursor_effect =
             if drop_handler.hovered_is_valid { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
@@ -111,12 +111,12 @@ impl FileDropHandler {
     pub unsafe extern "system" fn DragOver(
         this: *mut IDropTarget,
         _grfKeyState: u32,
-        pt: *const POINTL,
+        pt: POINTL,
         pdwEffect: *mut u32,
     ) -> HRESULT {
         let drop_handler = unsafe { Self::from_interface(this) };
         if drop_handler.hovered_is_valid {
-            drop_handler.send_file_drag_position(unsafe { pt.as_ref() });
+            drop_handler.send_file_drag_position(pt);
         }
         unsafe {
             *pdwEffect = drop_handler.cursor_effect;
@@ -143,13 +143,13 @@ impl FileDropHandler {
         this: *mut IDropTarget,
         pDataObj: *const IDataObject,
         _grfKeyState: u32,
-        pt: *const POINTL,
+        pt: POINTL,
         _pdwEffect: *mut u32,
     ) -> HRESULT {
         use crate::event::WindowEvent::DroppedFile;
         let drop_handler = unsafe { Self::from_interface(this) };
         if drop_handler.hovered_is_valid {
-            drop_handler.send_file_drag_position(unsafe { pt.as_ref() });
+            drop_handler.send_file_drag_position(pt);
         }
         let hdrop = unsafe {
             Self::iterate_filenames(pDataObj, |filename| {
@@ -229,8 +229,7 @@ impl FileDropHandler {
 }
 
 impl FileDropHandlerData {
-    fn send_file_drag_position(&self, point: Option<&POINTL>) {
-        let Some(point) = point else { return };
+    fn send_file_drag_position(&self, point: POINTL) {
         let mut client = POINT { x: point.x, y: point.y };
         if unsafe { ScreenToClient(self.window, &mut client) } != 0 {
             self.send_event(Event::WindowEvent {
