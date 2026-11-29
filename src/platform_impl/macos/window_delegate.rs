@@ -9,11 +9,11 @@ use core_graphics::display::{CGDisplay, CGPoint};
 use monitor::VideoModeHandle;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSAppKitVersionNumber, NSAppKitVersionNumber10_12, NSAppearance, NSAppearanceCustomization,
     NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSBackingStoreType,
-    NSColor, NSDraggingDestination, NSFilenamesPboardType, NSPasteboard,
+    NSColor, NSDragOperation, NSDraggingDestination, NSFilenamesPboardType, NSPasteboard,
     NSRequestUserAttentionType, NSScreen, NSView, NSWindowButton, NSWindowDelegate,
     NSWindowFullScreenButton, NSWindowLevel, NSWindowOcclusionState, NSWindowOrderingMode,
     NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
@@ -379,13 +379,23 @@ declare_class!(
                 None => return false.into(),
             };
             let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
+            if filenames.count() == 0 {
+                return false.into();
+            }
 
             filenames.into_iter().for_each(|file| {
                 let path = PathBuf::from(file.to_string());
                 self.queue_event(WindowEvent::HoveredFile(path));
             });
+            self.file_drag_position(sender);
 
             true
+        }
+
+        #[method(draggingUpdated:)]
+        fn dragging_updated(&self, sender: &NSObject) -> NSDragOperation {
+            self.file_drag_position(sender);
+            NSDragOperation::Copy
         }
 
         /// Invoked when the image is released
@@ -405,10 +415,18 @@ declare_class!(
             let pb: Retained<NSPasteboard> = unsafe { msg_send_id![sender, draggingPasteboard] };
             let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
                 Some(filenames) => filenames,
-                None => return false.into(),
+                None => {
+                    self.queue_event(WindowEvent::HoveredFileCancelled);
+                    return false.into();
+                }
             };
             let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
+            if filenames.count() == 0 {
+                self.queue_event(WindowEvent::HoveredFileCancelled);
+                return false.into();
+            }
 
+            self.file_drag_position(sender);
             filenames.into_iter().for_each(|file| {
                 let path = PathBuf::from(file.to_string());
                 self.queue_event(WindowEvent::DroppedFile(path));
@@ -820,6 +838,15 @@ impl WindowDelegate {
 
     pub(crate) fn queue_event(&self, event: WindowEvent) {
         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
+    }
+
+    fn file_drag_position(&self, sender: &NSObject) {
+        let Some(view) = self.window().contentView() else { return };
+        // The dragging destination callbacks receive an NSDraggingInfo object.
+        let window_point: NSPoint = unsafe { msg_send![sender, draggingLocation] };
+        let point = view.convertPoint_fromView(window_point, None);
+        let position = LogicalPosition::new(point.x, point.y).to_physical(self.scale_factor());
+        self.queue_event(WindowEvent::HoveredFileMoved(position));
     }
 
     fn handle_scale_factor_changed(&self, scale_factor: CGFloat) {

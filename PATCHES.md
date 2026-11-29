@@ -303,3 +303,8 @@ downstream integrations do not leak drag coordinates into later drags.
 **API note:** `WindowEvent` is not `#[non_exhaustive]`, so downstream exhaustive matches on
 `WindowEvent` need a `WindowEvent::HoveredFileMoved` arm (`storytold/egui#17` updates
 `egui-winit`).
+
+The desktop follow-up emits the same event from AppKit drag callbacks, OLE drag callbacks, and
+X11 `XdndPosition` messages. It translates each position into client-area physical pixels and
+keeps the final position available before the file drop is delivered. An X11 drop with no local
+files cancels the hover. The existing Wayland path remains the implementation for Wayland.
