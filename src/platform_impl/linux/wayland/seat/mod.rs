@@ -19,6 +19,7 @@ use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::types::cursor_fallback::resolve_theme_spec;
 use crate::platform_impl::wayland::window::state::TextInputLeft;
 use crate::platform_impl::wayland::WindowId;
 
@@ -116,6 +117,11 @@ impl SeatHandler for WinitState {
                     .map(|state| state.get_viewport(&surface, queue_handle));
                 let surface_id = surface.id();
                 let pointer_data = WinitPointerData::new(seat.clone(), viewport);
+                let fallback_theme = resolve_theme_spec();
+                let theme_spec = match fallback_theme.as_ref() {
+                    Some((name, size)) => ThemeSpec::Named { name: name.as_str(), size: *size },
+                    None => ThemeSpec::System,
+                };
                 let themed_pointer = self
                     .seat_state
                     .get_pointer_with_theme_and_data(
@@ -123,7 +129,7 @@ impl SeatHandler for WinitState {
                         &seat,
                         self.shm.wl_shm(),
                         surface,
-                        ThemeSpec::System,
+                        theme_spec,
                         pointer_data,
                     )
                     .expect("failed to create pointer with present capability.");

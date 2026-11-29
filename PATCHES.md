@@ -36,6 +36,7 @@ input lives in `craft-tablet`).
 | W27 | `f40c76a2` | Wayland: text-input-v3 surrounding text (`WindowExtWayland::set_ime_surrounding_text`, `set_ime_surrounding_text_with_change_cause`, `clear_ime_surrounding_text`), delete-surrounding attached to the commit (`take_ime_delete_surrounding` → `ImeDeleteSurrounding { before_bytes, after_bytes }`), per-seat preedit ownership and outgoing state waiting for a matching `done` (E21b) | master has both as core API (`Ime::DeleteSurrounding`) | the egui → 0.31 move | storytold/winit PR #7; craft-libs#198 (I7) |
 | W30 | this commit | Linux: the first window created without an activation token takes the launcher's (`XDG_ACTIVATION_TOKEN` on Wayland, `DESKTOP_STARTUP_ID` on X11) and hands it back as one given through `with_activation_token` would be (`platform_impl/linux/startup_token.rs`), so GNOME drops the busy cursor and a Wayland window opens focused; later windows don't reuse the spent token, an empty or oversized (over 1,024 bytes) token is ignored, and the variable stays in the environment (changing it while other threads may read it is unsound) | none; to be proposed | upstream release that hands the launcher's token to the first window | pdfcraft vendor patch (14); cadcraft#2030 (`tests/winit_startup_token.rs`) |
 | W36 | `924c77b4` | Windows: an Alt code (Alt+0181 for µ) types its character; Windows sends it in `WM_CHAR` after Alt's key-up, which the keyboard builder dropped as IME text. It goes on a press of an unidentified key (as `VK_PACKET` is reported) with a release after it | none found; to be proposed | upstream release with an equivalent | pdfcraft#5746 |
+| W47 | this commit | Wayland (legacy fallback): when a compositor lacks `wp_cursor_shape_manager_v1`, resolve a readable XCursor theme if `default` is missing/dangling, clear stale `wp_viewport` destinations on named-cursor switches, retry `CursorIcon::Default` on missing shapes, and fall back to a built-in 16×22 `wl_shm` arrow if no XCursor files exist (`types/cursor_fallback.rs`, `seat/mod.rs`, `window/state.rs`) | none; legacy compatibility fallback | drop once Craft's Linux support floor moves past GNOME 46 / Plasma 5 LTS desktops (Ubuntu 24.04 LTS, Zorin OS 18, Debian 12) or an upstream winit release adds equivalent fallback | wordcraft#4049, wordcraft#8027, wordcraft#3456, photocraft#6239, lightcraft#1657 (`tests/pointer_patches.rs`) |
 
 Conflict resolved by hand: `wayland/seat/mod.rs` `remove_seat` keeps all three cleanups — cancel a
 file drag (W15), remove the seat from winit's clipboard (W15), destroy the seat's text input (W2).
@@ -223,3 +224,21 @@ cross-compilation checks for Windows x86_64 GNU and macOS AArch64. Cross-compila
 execute native tests. The main-thread AppKit harness, Windows native message/IMM tests, live
 XIM/Wayland input methods, matching egui adapter and downstream custom editors remain separate
 qualification gates. Human review and merge are required.
+
+## Wayland legacy cursor fallback (W47)
+
+**Maintainer note on legacy scope:** Modern Wayland compositors advertise
+`wp_cursor_shape_manager_v1`, which draws named cursors server-side and bypasses this code
+entirely. Distros that already natively eliminate the invisible-cursor bug include **Ubuntu
+26.04 LTS** (GNOME 50), **Debian 13 "Trixie"** (GNOME 48 / Plasma 6.3), **Fedora 42–45**
+(GNOME 48–51 / Plasma 6), and rolling distros on GNOME ≥ 48, KDE Plasma 6 / KWin, Sway,
+Hyprland, or niri.
+
+This patch specifically bridges still-supported LTS desktops whose compositors predate
+`wp_cursor_shape_manager_v1` — notably **Ubuntu 24.04 LTS** (GNOME 46, supported to April
+2029), **Zorin OS 18** (GNOME 46, supported to June 2029), and **Debian 12 "Bookworm"**
+(GNOME 43 / Plasma 5.27, LTS to June 2028) — especially in Flatpak sandboxes where
+`/usr/share/icons` holds only `hicolor` or `default/index.theme` is a dangling symlink into
+`/etc/alternatives`. Because this adds legacy fallback code that will become obsolete as users
+move to GNOME 48+ / Plasma 6, it is isolated in `types/cursor_fallback.rs` with zero new
+dependencies and can be removed cleanly once those LTS baselines drop off the support matrix.

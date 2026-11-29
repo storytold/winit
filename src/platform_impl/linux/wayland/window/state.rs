@@ -21,7 +21,7 @@ use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use sctk::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as XdgResizeEdge;
 
 use sctk::compositor::{CompositorState, Region, SurfaceData, SurfaceDataExt};
-use sctk::seat::pointer::{PointerDataExt, ThemedPointer};
+use sctk::seat::pointer::{PointerDataExt, PointerThemeError, ThemedPointer};
 use sctk::shell::xdg::window::{DecorationMode, Window, WindowConfigure};
 use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
@@ -175,6 +175,12 @@ pub struct WindowState {
 
     selected_cursor: SelectedCursor,
 
+    /// Lazily allocated built-in fallback cursor when no Wayland cursor theme is readable.
+    fallback_cursor: Option<CustomCursor>,
+
+    /// Whether the missing-theme fallback warning has already been logged for this window.
+    cursor_fallback_warned: bool,
+
     /// Whether the cursor is visible.
     pub cursor_visible: bool,
 
@@ -311,6 +317,8 @@ impl WindowState {
             csd_fails: false,
             cursor_grab_mode: GrabState::new(),
             selected_cursor: Default::default(),
+            fallback_cursor: None,
+            cursor_fallback_warned: false,
             cursor_visible: true,
             decorate: true,
             fractional_scale,
@@ -857,11 +865,109 @@ impl WindowState {
             return;
         }
 
-        self.apply_on_pointer(|pointer, _| {
-            if pointer.set_cursor(&self.connection, cursor_icon).is_err() {
-                warn!("Failed to set cursor to {:?}", cursor_icon);
+        let mut need_fallback = false;
+        self.apply_on_pointer(|pointer, data| {
+            // Clear any viewport destination left by a previous custom bitmap cursor before
+            // asking SCTK's legacy XCursor path to reuse the same pointer surface.
+            if let Some(viewport) = data.viewport() {
+                viewport.set_destination(-1, -1);
             }
-        })
+
+            match pointer.set_cursor(&self.connection, cursor_icon) {
+                Ok(()) => (),
+                Err(PointerThemeError::CursorNotFound) => {
+                    if cursor_icon != CursorIcon::Default
+                        && pointer.set_cursor(&self.connection, CursorIcon::Default).is_ok()
+                    {
+                        warn!("Failed to set cursor to {:?}; falling back to Default", cursor_icon);
+                    } else {
+                        need_fallback = true;
+                    }
+                },
+                Err(_) => {
+                    warn!("Failed to set cursor to {:?}", cursor_icon);
+                },
+            }
+        });
+
+        if need_fallback {
+            if !self.cursor_fallback_warned {
+                warn!("No Wayland cursor theme for {:?}; using fallback cursor", cursor_icon);
+                self.cursor_fallback_warned = true;
+            }
+            self.ensure_fallback_cursor();
+            if let Some(fallback) = self.fallback_cursor.as_ref() {
+                self.apply_on_pointer(|pointer, data| {
+                    Self::attach_fallback_cursor(pointer, data, fallback);
+                });
+            }
+        }
+    }
+
+    /// Set a named cursor icon on a pointer hovering client-side decorations.
+    pub(crate) fn set_frame_cursor(
+        &mut self,
+        pointer: &ThemedPointer<WinitPointerData>,
+        cursor_icon: CursorIcon,
+    ) {
+        let data = pointer.pointer().winit_data();
+        if let Some(viewport) = data.viewport() {
+            viewport.set_destination(-1, -1);
+        }
+
+        if let Err(PointerThemeError::CursorNotFound) =
+            pointer.set_cursor(&self.connection, cursor_icon)
+        {
+            if cursor_icon != CursorIcon::Default
+                && pointer.set_cursor(&self.connection, CursorIcon::Default).is_ok()
+            {
+                return;
+            }
+            self.ensure_fallback_cursor();
+            if let Some(fallback) = self.fallback_cursor.as_ref() {
+                Self::attach_fallback_cursor(pointer, data, fallback);
+            }
+        }
+    }
+
+    fn ensure_fallback_cursor(&mut self) {
+        if self.fallback_cursor.is_none() {
+            let (rgba, width, height, hotspot_x, hotspot_y) =
+                crate::platform_impl::wayland::types::cursor_fallback::fallback_arrow_rgba();
+            let mut pool = self.custom_cursor_pool.lock().unwrap();
+            self.fallback_cursor =
+                CustomCursor::from_rgba(&mut pool, &rgba, width, height, hotspot_x, hotspot_y);
+        }
+    }
+
+    fn attach_fallback_cursor(
+        pointer: &ThemedPointer<WinitPointerData>,
+        data: &WinitPointerData,
+        cursor: &CustomCursor,
+    ) {
+        let serial = match pointer
+            .pointer()
+            .data::<WinitPointerData>()
+            .and_then(|d| d.pointer_data().latest_enter_serial())
+        {
+            Some(serial) => serial,
+            None => return,
+        };
+
+        let surface = pointer.surface();
+        if let Some(viewport) = data.viewport() {
+            viewport.set_destination(-1, -1);
+        }
+        surface.set_buffer_scale(1);
+        surface.attach(Some(cursor.buffer.wl_buffer()), 0, 0);
+        if surface.version() >= 4 {
+            surface.damage_buffer(0, 0, cursor.w, cursor.h);
+        } else {
+            surface.damage(0, 0, cursor.w, cursor.h);
+        }
+        surface.commit();
+
+        pointer.pointer().set_cursor(serial, Some(surface), cursor.hotspot_x, cursor.hotspot_y);
     }
 
     /// Set the custom cursor icon.

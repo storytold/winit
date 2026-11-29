@@ -39,7 +39,7 @@ mod scroll;
 impl PointerHandler for WinitState {
     fn pointer_frame(
         &mut self,
-        connection: &Connection,
+        _connection: &Connection,
         _: &QueueHandle<Self>,
         pointer: &WlPointer,
         events: &[PointerEvent],
@@ -96,7 +96,7 @@ impl PointerHandler for WinitState {
                         event.position.0,
                         event.position.1,
                     ) {
-                        let _ = themed_pointer.set_cursor(connection, icon);
+                        window.set_frame_cursor(themed_pointer, icon);
                     }
                 },
                 PointerEventKind::Leave { .. } if parent_surface != surface => {

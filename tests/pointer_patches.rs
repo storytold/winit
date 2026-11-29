@@ -65,3 +65,42 @@ fn wayland_pixel_wheels_report_moved() {
         "axis events don't take their phase from the scroll source"
     );
 }
+
+#[test]
+fn wayland_missing_cursor_theme_falls_back_to_visible_cursor() {
+    // Compositors without `wp_cursor_shape_manager_v1` (e.g. GNOME 46 on Ubuntu 24.04 LTS /
+    // Zorin OS 18) rely on client-side XCursor files. Inside Flatpak sandboxes or when the
+    // implicit `default` theme is a dangling symlink, winit 0.30.13 logged "Failed to set cursor"
+    // and left the pointer invisible once hidden (storytold/wordcraft#4049, photocraft#6239,
+    // lightcraft#1657).
+    let seat = source("linux/wayland/seat/mod.rs");
+    assert!(
+        seat.contains("resolve_theme_spec()"),
+        "seat pointer creation does not resolve fallback XCursor theme"
+    );
+
+    let state = source("linux/wayland/window/state.rs");
+    let set_cursor = section(
+        &state,
+        "pub fn set_cursor(&mut self, cursor_icon: CursorIcon)",
+        "/// Set a named cursor icon",
+    );
+    assert!(
+        set_cursor.contains("viewport.set_destination(-1, -1)"),
+        "set_cursor does not clear stale wp_viewport destination before legacy cursor switches"
+    );
+    assert!(
+        set_cursor.contains("PointerThemeError::CursorNotFound"),
+        "set_cursor does not handle CursorNotFound fallback"
+    );
+    assert!(
+        set_cursor.contains("ensure_fallback_cursor()"),
+        "set_cursor does not fall back to a built-in wl_shm cursor when no theme is readable"
+    );
+
+    let pointer = source("linux/wayland/seat/pointer/mod.rs");
+    assert!(
+        pointer.contains("window.set_frame_cursor(themed_pointer, icon);"),
+        "CSD border cursor does not share the fallback path"
+    );
+}
