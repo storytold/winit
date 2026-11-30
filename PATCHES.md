@@ -37,6 +37,7 @@ input lives in `craft-tablet`).
 | W42 | `0ecdbe5e` | Wayland: the KDE blur protocol (`wayland-protocols-plasma`, whose protocol XML is LGPL-2.1-or-later) is compiled only with the new `wayland-kde-blur` feature, off by default and not part of `wayland`; without it `set_blur`/`with_blur` are ignored on Wayland (CI job `kde-blur-opt-in` checks the dependency graph; CI row `Wayland KDE blur` builds the blur code) | none; master enables `wayland-protocols-plasma` with `wayland` | keep while the suite ships no LGPL code | storytold/winit PR #43; storytold/vectorcraft#9113 |
 | W30 | this commit | Linux: the first window created without an activation token takes the launcher's (`XDG_ACTIVATION_TOKEN` on Wayland, `DESKTOP_STARTUP_ID` on X11) and hands it back as one given through `with_activation_token` would be (`platform_impl/linux/startup_token.rs`), so GNOME drops the busy cursor and a Wayland window opens focused; later windows don't reuse the spent token, an empty or oversized (over 1,024 bytes) token is ignored, and the variable stays in the environment (changing it while other threads may read it is unsound) | none; to be proposed | upstream release that hands the launcher's token to the first window | pdfcraft vendor patch (14); cadcraft#2030 (`tests/winit_startup_token.rs`) |
 | W36 | `924c77b4` | Windows: an Alt code (Alt+0181 for µ) types its character; Windows sends it in `WM_CHAR` after Alt's key-up, which the keyboard builder dropped as IME text. It goes on a press of an unidentified key (as `VK_PACKET` is reported) with a release after it | none found; to be proposed | upstream release with an equivalent | pdfcraft#5746 |
+| W45 | this branch | Wayland: forward surface-local drag coordinates from `wl_data_device` `enter`/`motion` as `WindowEvent::HoveredFileMoved(PhysicalPosition<f64>)` (scaled by the window's scale factor, frozen after drop) and emit `HoveredFileCancelled` on cancel or empty `text/uri-list` drop; adds a `WindowEvent` variant (not `#[non_exhaustive]`, paired with `storytold/egui#17`) | none; to be proposed with W15 (#4729) | same as W15 | storytold/photocraft#10225; storytold/winit#29 |
 
 Conflict resolved by hand: `wayland/seat/mod.rs` `remove_seat` keeps all three cleanups — cancel a
 file drag (W15), remove the seat from winit's clipboard (W15), destroy the seat's text input (W2).
@@ -289,3 +290,22 @@ KDE and Sway were not tested. Physical pointer-capability/seat removal and a liv
 compositor without pointer-gestures remain untested; scale/reset/cancellation policy
 is covered by the automated tests. Raw traces and the synthetic fixture are local
 verification artifacts, not repository assets.
+
+## W45: Wayland file drag coordinates (`WindowEvent::HoveredFileMoved`)
+
+Forwards surface-local drag coordinates from `wl_data_device::enter` and `wl_data_device::motion`
+in `src/platform_impl/linux/wayland/seat/dnd.rs` as
+`WindowEvent::HoveredFileMoved(PhysicalPosition<f64>)` scaled by the target window's scale factor
+(`storytold/photocraft#10225`). Motion after `drop_performed` is ignored so the final drop position
+stays frozen while `text/uri-list` is read, and cancelling an active file drag or completing a
+`text/uri-list` drop with no local `file://` URIs emits `WindowEvent::HoveredFileCancelled` so
+downstream integrations do not leak drag coordinates into later drags.
+
+**API note:** `WindowEvent` is not `#[non_exhaustive]`, so downstream exhaustive matches on
+`WindowEvent` need a `WindowEvent::HoveredFileMoved` arm (`storytold/egui#17` updates
+`egui-winit`).
+
+The desktop follow-up emits the same event from AppKit drag callbacks, OLE drag callbacks, and
+X11 `XdndPosition` messages. It translates each position into client-area physical pixels and
+keeps the final position available before the file drop is delivered. An X11 drop with no local
+files cancels the hover. The existing Wayland path remains the implementation for Wayland.
