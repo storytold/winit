@@ -56,3 +56,9 @@ changelog entry.
   part of `wayland`. Without it, `Window::set_blur` and `WindowAttributes::with_blur` do nothing on
   Wayland. The implicit `wayland-protocols-plasma` feature has been removed; enable
   `wayland-kde-blur` instead.
+
+### Fixed
+
+- On macOS, a `set_fullscreen` call made before the fullscreen transition an earlier one started
+  is no longer dropped, so leaving fullscreen right after entering it no longer leaves the window
+  fullscreen.
