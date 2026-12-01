@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::HashSet;
 use tracing::{info, warn};
@@ -263,6 +263,10 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
+    /// When the outstanding frame callback was requested and when the window last showed it is on
+    /// screen (W43).
+    frame_callback_clock: FrameCallbackClock,
+
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     #[cfg(feature = "wayland-kde-blur")]
@@ -322,6 +326,7 @@ impl WindowState {
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
+            frame_callback_clock: FrameCallbackClock::default(),
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -372,11 +377,13 @@ impl WindowState {
     /// The frame callback was received, but not yet sent to the user.
     pub fn frame_callback_received(&mut self) {
         self.frame_callback_state = FrameCallbackState::Received;
+        self.frame_callback_clock.settled();
     }
 
     /// Reset the frame callbacks state.
     pub fn frame_callback_reset(&mut self) {
         self.frame_callback_state = FrameCallbackState::None;
+        self.frame_callback_clock.settled();
     }
 
     /// Request a frame callback if we don't have one for this window in flight.
@@ -385,10 +392,31 @@ impl WindowState {
         match self.frame_callback_state {
             FrameCallbackState::None | FrameCallbackState::Received => {
                 self.frame_callback_state = FrameCallbackState::Requested;
+                self.frame_callback_clock.requested(Instant::now());
                 surface.frame(&self.queue_handle, surface.clone());
             },
             FrameCallbackState::Requested => (),
         }
+    }
+
+    /// The window showed it is on screen: the compositor activated it or a pointer entered it.
+    pub fn note_shown(&mut self) {
+        self.frame_callback_clock.shown(Instant::now());
+    }
+
+    /// When the outstanding frame callback counts as lost, if it can (W43).
+    pub fn frame_callback_lost_at(&self) -> Option<Instant> {
+        match self.frame_callback_state {
+            FrameCallbackState::Requested => self.frame_callback_clock.lost_at(),
+            FrameCallbackState::None | FrameCallbackState::Received => None,
+        }
+    }
+
+    /// Whether redraws wait for an outstanding frame callback at `now`: one is requested and has
+    /// not counted as lost.
+    pub fn frame_callback_pending(&self, now: Instant) -> bool {
+        self.frame_callback_state == FrameCallbackState::Requested
+            && !self.frame_callback_lost_at().is_some_and(|lost_at| now >= lost_at)
     }
 
     pub fn configure(
@@ -520,6 +548,12 @@ impl WindowState {
             })
             // NOTE: `None` is present for the initial configure, thus we must always resize.
             .unwrap_or(true);
+
+        if new_state.contains(XdgWindowState::ACTIVATED)
+            && !new_state.contains(XdgWindowState::SUSPENDED)
+        {
+            self.note_shown();
+        }
 
         // NOTE: Set the configure before doing a resize, since we query it during it.
         self.last_configure = Some(configure);
@@ -740,6 +774,7 @@ impl WindowState {
 
     /// Register pointer on the top-level.
     pub fn pointer_entered(&mut self, added: Weak<ThemedPointer<WinitPointerData>>) {
+        self.note_shown();
         self.pointers.push(added);
         self.reload_cursor_style();
 
@@ -1136,6 +1171,7 @@ impl WindowState {
     /// Add seat focus for the window.
     #[inline]
     pub fn add_seat_focus(&mut self, seat: ObjectId) {
+        self.note_shown();
         self.seat_focus.insert(seat);
     }
 
@@ -1597,6 +1633,49 @@ impl GrabState {
     }
 }
 
+/// How long a frame callback may stay unanswered after the window showed it is on screen before it
+/// counts as lost (W43). A compositor sends a shown window its callbacks within a few frames.
+pub const LOST_FRAME_CALLBACK: Duration = Duration::from_secs(1);
+
+/// When the outstanding frame callback was requested and when the window last showed it is on
+/// screen (W43).  A compositor withholds frame callbacks from a window it does not show (minimized,
+/// on another workspace, covered by a fullscreen window) and may never send one requested while it
+/// was hidden: redraws then wait on it forever and the window, shown again, keeps its last frame. A
+/// callback counts as lost [`LOST_FRAME_CALLBACK`] after the window showed it is on screen
+/// (activated, focused or entered by a pointer) since the request; a window that never shows it
+/// waits as before, so a hidden one is not painted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameCallbackClock {
+    requested_at: Option<Instant>,
+    shown_at: Option<Instant>,
+}
+
+impl FrameCallbackClock {
+    /// A frame callback was requested at `now`.
+    pub fn requested(&mut self, now: Instant) {
+        self.requested_at = Some(now);
+    }
+
+    /// The outstanding callback arrived or was dropped.
+    pub fn settled(&mut self) {
+        self.requested_at = None;
+    }
+
+    /// The window showed it is on screen at `now`.
+    pub fn shown(&mut self, now: Instant) {
+        self.shown_at = Some(now);
+    }
+
+    /// When the outstanding callback counts as lost: [`LOST_FRAME_CALLBACK`] after the window last
+    /// showed it is on screen, if it did since the request; `None` with no callback outstanding or
+    /// no showing since.
+    pub fn lost_at(&self) -> Option<Instant> {
+        let requested_at = self.requested_at?;
+        let shown_at = self.shown_at.filter(|shown_at| *shown_at >= requested_at)?;
+        Some(shown_at + LOST_FRAME_CALLBACK)
+    }
+}
+
 /// The state of the frame callback.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameCallbackState {
@@ -1631,5 +1710,49 @@ fn into_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
         Some(Theme::Light) => sctk_adwaita::FrameConfig::light(),
         Some(Theme::Dark) => sctk_adwaita::FrameConfig::dark(),
         None => sctk_adwaita::FrameConfig::auto(),
+    }
+}
+
+#[cfg(test)]
+mod frame_callback_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{FrameCallbackClock, LOST_FRAME_CALLBACK};
+
+    /// A callback requested while the window was hidden never counts as lost on its own: a hidden
+    /// window keeps waiting, so it is not painted.
+    #[test]
+    fn a_callback_outstanding_without_a_showing_waits() {
+        let start = Instant::now();
+        let mut clock = FrameCallbackClock::default();
+        clock.shown(start);
+        clock.requested(start + Duration::from_millis(10));
+        assert_eq!(clock.lost_at(), None, "a showing before the request does not count");
+    }
+
+    /// Shown again after the request (activated, focused or entered by a pointer), the window
+    /// redraws once the callback has stayed away for `LOST_FRAME_CALLBACK` since.
+    #[test]
+    fn a_window_shown_after_the_request_counts_the_callback_lost_a_second_later() {
+        let start = Instant::now();
+        let mut clock = FrameCallbackClock::default();
+        clock.requested(start);
+        let shown = start + Duration::from_secs(3600);
+        clock.shown(shown);
+        assert_eq!(clock.lost_at(), Some(shown + LOST_FRAME_CALLBACK));
+    }
+
+    /// A callback that arrives or is dropped leaves nothing to count as lost, until the next
+    /// request.
+    #[test]
+    fn a_settled_callback_is_never_lost() {
+        let start = Instant::now();
+        let mut clock = FrameCallbackClock::default();
+        clock.requested(start);
+        clock.shown(start + Duration::from_millis(5));
+        clock.settled();
+        assert_eq!(clock.lost_at(), None);
+        clock.requested(start + Duration::from_millis(20));
+        assert_eq!(clock.lost_at(), None, "the showing came before this request");
     }
 }

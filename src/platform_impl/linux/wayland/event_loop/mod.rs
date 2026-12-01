@@ -274,7 +274,23 @@ impl<T: 'static> EventLoop<T> {
                         Some(wait_deadline.saturating_duration_since(start))
                     },
                 };
-                min_timeout(control_flow_timeout, timeout)
+                // Wake when a redraw that waits on a frame callback may go ahead without it (W43).
+                let lost_frame_callback = self.with_state(|state| {
+                    let requests = state.window_requests.get_mut();
+                    state
+                        .windows
+                        .get_mut()
+                        .iter()
+                        .filter(|(id, _)| {
+                            requests.get(id).is_some_and(|request| {
+                                request.redraw_requested.load(Ordering::Relaxed)
+                            })
+                        })
+                        .filter_map(|(_, window)| window.lock().unwrap().frame_callback_lost_at())
+                        .min()
+                        .map(|lost_at| lost_at.saturating_duration_since(start))
+                });
+                min_timeout(min_timeout(control_flow_timeout, timeout), lost_frame_callback)
             };
 
             // NOTE Ideally we should flush as the last thing we do before polling
@@ -520,8 +536,14 @@ impl<T: 'static> EventLoop<T> {
                 let mut window =
                     state.windows.get_mut().get_mut(window_id).unwrap().lock().unwrap();
 
-                if window.frame_callback_state() == FrameCallbackState::Requested {
+                // A callback the compositor withheld while the window was hidden counts as lost
+                // once the window showed it is on screen again (W43); until then redraws wait for
+                // it.
+                if window.frame_callback_pending(Instant::now()) {
                     return None;
+                }
+                if window.frame_callback_state() == FrameCallbackState::Requested {
+                    tracing::debug!("frame callback lost for {window_id:?}; redrawing without it");
                 }
 
                 // Reset the frame callbacks state.

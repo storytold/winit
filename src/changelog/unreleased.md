@@ -56,3 +56,9 @@ changelog entry.
   part of `wayland`. Without it, `Window::set_blur` and `WindowAttributes::with_blur` do nothing on
   Wayland. The implicit `wayland-protocols-plasma` feature has been removed; enable
   `wayland-kde-blur` instead.
+
+### Fixed
+
+- On Wayland, a window whose frame callback the compositor withheld while it was hidden redraws
+  again once it is shown: the callback counts as lost a second after the window is activated,
+  focused or entered by a pointer. Before, the window kept its last frame for good.
