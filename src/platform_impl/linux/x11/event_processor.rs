@@ -1279,6 +1279,12 @@ impl EventProcessor {
         if self.window_exists(window) {
             let position = PhysicalPosition::new(event.event_x, event.event_y);
 
+            // The position reported here is the one the next motion is compared with, so a motion
+            // back to where the cursor last moved before it left is still reported.
+            self.with_window(window, |window| {
+                window.shared_state_lock().cursor_pos = Some((event.event_x, event.event_y));
+            });
+
             let event =
                 Event::WindowEvent { window_id, event: WindowEvent::CursorEntered { device_id } };
             callback(&self.target, event);
@@ -1340,7 +1346,10 @@ impl EventProcessor {
         let position = PhysicalPosition::new(xev.event_x, xev.event_y);
 
         if let Some(window) = self.with_window(window, Arc::clone) {
-            window.shared_state_lock().has_focus = true;
+            let mut shared_state_lock = window.shared_state_lock();
+            shared_state_lock.has_focus = true;
+            // The position reported below is the one the next motion is compared with.
+            shared_state_lock.cursor_pos = Some((xev.event_x, xev.event_y));
         }
 
         let event = Event::WindowEvent { window_id, event: WindowEvent::Focused(true) };
@@ -1447,6 +1456,11 @@ impl EventProcessor {
             // Mouse cursor position changes when touch events are received.
             // Only the first concurrently active touch ID moves the mouse cursor.
             if is_first_touch(&mut self.first_touch, &mut self.num_touch, id, phase) {
+                // The position reported here is the one the next motion is compared with.
+                self.with_window(window, |window| {
+                    window.shared_state_lock().cursor_pos = Some((xev.event_x, xev.event_y));
+                });
+
                 let event = Event::WindowEvent {
                     window_id,
                     event: WindowEvent::CursorMoved {

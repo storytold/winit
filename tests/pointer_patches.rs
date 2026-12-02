@@ -65,3 +65,39 @@ fn wayland_pixel_wheels_report_moved() {
         "axis events don't take their phase from the scroll source"
     );
 }
+
+#[test]
+fn x11_a_motion_back_to_where_the_cursor_left_is_reported() {
+    // A motion is reported only when it differs from the window's `cursor_pos`. Entering the
+    // window, taking the focus and the first touch report a position of their own; while they
+    // left `cursor_pos` behind, a motion back to where the cursor last moved before was dropped
+    // as no motion, and the next press came at the position reported last. Automation that clicks
+    // the same point again (xdotool, XTest) meets this every time. Upstream:
+    // rust-windowing/winit#4850 makes the same change on master.
+    let x11 = source("linux/x11/event_processor.rs");
+    let motion = section(&x11, "fn xinput2_mouse_motion", "fn xinput2_mouse_enter");
+    assert!(
+        motion.contains("util::maybe_change(&mut shared_state_lock.cursor_pos, new_cursor_pos)"),
+        "motions are compared with `cursor_pos` (if not, this guard is moot)"
+    );
+    let enter = section(&x11, "fn xinput2_mouse_enter", "fn xinput2_mouse_left");
+    assert!(
+        enter.contains("cursor_pos = Some((event.event_x, event.event_y))"),
+        "entering doesn't set the position motions are compared with"
+    );
+    let focused = section(&x11, "fn xinput2_focused", "fn xinput2_unfocused");
+    assert!(
+        focused.contains("cursor_pos = Some((xev.event_x, xev.event_y))"),
+        "taking the focus doesn't set the position motions are compared with"
+    );
+    let touch = section(&x11, "fn xinput2_touch", "fn xinput2_raw_button_input");
+    assert!(
+        touch.contains("cursor_pos = Some((xev.event_x, xev.event_y))"),
+        "the first touch doesn't set the position motions are compared with"
+    );
+    assert_eq!(
+        x11.matches("WindowEvent::CursorMoved").count(),
+        4,
+        "a `CursorMoved` reported anywhere else must set `cursor_pos` too"
+    );
+}
