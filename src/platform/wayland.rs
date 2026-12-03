@@ -379,6 +379,17 @@ pub struct ImeDeleteSurrounding {
 pub trait WindowExtWayland {
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+
+    /// The window's xdg-foreign v2 export handle, for naming this window as the parent of another
+    /// client's surface, such as a portal or helper dialog.
+    ///
+    /// A desktop portal takes it as `wayland:` followed by the handle. It stays valid while the
+    /// window exists. Returns [`None`] on X11, when the compositor has no `zxdg_exporter_v2`, or
+    /// before the compositor has sent the handle.
+    fn exported_handle(&self) -> Option<String> {
+        None
+    }
+
     /// Tells the input method the text around the cursor of the focused text field, so it can
     /// base suggestions and corrections on it (text-input-v3 surrounding text).
     ///
@@ -520,6 +531,15 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => None,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
+        }
+    }
+
+    fn exported_handle(&self) -> Option<String> {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => None,
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.exported_handle(),
         }
     }
 }

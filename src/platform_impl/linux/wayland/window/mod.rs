@@ -11,6 +11,7 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use sctk::reexports::protocols::xdg::foreign::zv2::client::zxdg_exported_v2::ZxdgExportedV2;
 use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
 use sctk::shell::WaylandSurface;
 
@@ -32,6 +33,7 @@ use super::event_loop::sink::EventSink;
 use super::output::MonitorHandle;
 use super::state::WinitState;
 use super::types::xdg_activation::XdgActivationTokenData;
+use super::types::xdg_foreign::XdgExportedData;
 use super::{ActiveEventLoop, WaylandError, WindowId};
 
 pub(crate) mod state;
@@ -61,6 +63,9 @@ pub struct Window {
 
     /// The state of the requested attention from the `xdg_activation`.
     attention_requested: Arc<AtomicBool>,
+
+    /// The window's xdg foreign export, which other clients use to name it as their parent.
+    exported: Option<ZxdgExportedV2>,
 
     /// Handle to the main queue to perform requests.
     queue_handle: QueueHandle<WinitState>,
@@ -182,6 +187,12 @@ impl Window {
         // XXX Do initial commit.
         window.commit();
 
+        // Export the window for other clients. Its handle arrives with the round trip below.
+        let exported = state
+            .xdg_exporter
+            .as_ref()
+            .map(|exporter| exporter.export_toplevel(&surface, &queue_handle));
+
         // Add the window and window requests into the state.
         let window_state = Arc::new(Mutex::new(window_state));
         let window_id = super::make_wid(&surface);
@@ -227,6 +238,7 @@ impl Window {
             queue_handle,
             xdg_activation,
             attention_requested: Arc::new(AtomicBool::new(false)),
+            exported,
             event_loop_awakener,
             window_requests,
             window_events_sink,
@@ -235,6 +247,10 @@ impl Window {
 
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+    }
+
+    pub(crate) fn exported_handle(&self) -> Option<String> {
+        self.exported.as_ref()?.data::<XdgExportedData>()?.handle()
     }
 }
 
@@ -844,6 +860,9 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some(exported) = self.exported.take() {
+            exported.destroy();
+        }
         self.window_requests.closed.store(true, Ordering::Release);
         self.event_loop_awakener.ping();
     }

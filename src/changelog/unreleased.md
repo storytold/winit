@@ -51,6 +51,8 @@ changelog entry.
   a second one.
 - On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
   support the pointer gestures protocol.
+- On Wayland, add `WindowExtWayland::exported_handle`, the window's xdg-foreign export handle,
+  which a desktop portal or another process uses to attach its dialog to the window.
 
 ### Changed
 

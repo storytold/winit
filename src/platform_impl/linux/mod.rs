@@ -140,6 +140,7 @@ impl fmt::Display for OsError {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Window {
     #[cfg(x11_platform)]
     X(x11::Window),
