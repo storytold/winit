@@ -1,24 +1,35 @@
 use std::cell::{Cell, RefCell};
 use std::mem;
-use std::rc::Weak;
+use std::panic::AssertUnwindSafe;
+use std::rc::{Rc, Weak};
 use std::time::Instant;
 
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSRunningApplication,
 };
-use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSURL,
+};
 
 use super::event_handler::EventHandler;
-use super::event_loop::{notify_windows_of_exit, stop_app_immediately, ActiveEventLoop, PanicInfo};
+use super::event_loop::{
+    notify_windows_of_exit, stop_app_immediately, stop_app_on_panic, ActiveEventLoop, PanicInfo,
+};
 use super::observer::{EventLoopWaker, RunLoop};
+use super::open_document::native::{open_documents, OpenDocumentHandler};
 use super::window::WinitWindow;
 use super::{menu, WindowId, DEVICE_ID};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
 use crate::window::WindowId as RootWindowId;
+
+pub(super) struct DocumentDelivery {
+    pub(super) handler: Box<OpenDocumentHandler>,
+    pub(super) panic_info: Rc<PanicInfo>,
+}
 
 #[derive(Debug)]
 pub(super) struct AppState {
@@ -26,6 +37,7 @@ pub(super) struct AppState {
     default_menu: bool,
     activate_ignoring_other_apps: bool,
     close_requested_on_terminate: bool,
+    document_delivery: Weak<DocumentDelivery>,
     termination_queued: Cell<bool>,
     run_loop: RunLoop,
     event_handler: EventHandler,
@@ -83,6 +95,38 @@ declare_class!(
     }
 );
 
+// Only the opted-in delegate implements this optional selector. AppKit can keep using its
+// normal document handling when the application has not installed a handler.
+declare_class!(
+    struct DocumentApplicationDelegate;
+
+    unsafe impl ClassType for DocumentApplicationDelegate {
+        type Super = ApplicationDelegate;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "WinitDocumentApplicationDelegate";
+    }
+
+    impl DeclaredClass for DocumentApplicationDelegate {}
+
+    unsafe impl DocumentApplicationDelegate {
+        #[method(application:openURLs:)]
+        fn open_urls(&self, _application: &NSApplication, urls: &NSArray<NSURL>) {
+            let state = self.as_super().ivars();
+            let Some(delivery) = state.document_delivery.upgrade() else { return };
+            if !delivery.panic_info.is_panicking() {
+                stop_app_on_panic(
+                    MainThreadMarker::from(self),
+                    Rc::downgrade(&delivery.panic_info),
+                    AssertUnwindSafe(|| {
+                        open_documents(urls, &*delivery.handler);
+                        state.run_loop.wakeup();
+                    }),
+                );
+            }
+        }
+    }
+);
+
 impl ApplicationDelegate {
     pub(super) fn new(
         mtm: MainThreadMarker,
@@ -90,12 +134,21 @@ impl ApplicationDelegate {
         default_menu: bool,
         activate_ignoring_other_apps: bool,
         close_requested_on_terminate: bool,
+        document_delivery: Option<&Rc<DocumentDelivery>>,
     ) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(AppState {
+        let this: Allocated<Self> = if document_delivery.is_some() {
+            // SAFETY: This main-thread-only subclass has no ivars or initializer of its own.
+            // Its allocated instances can be initialized exactly like their superclass.
+            unsafe { msg_send_id![DocumentApplicationDelegate::class(), alloc] }
+        } else {
+            mtm.alloc()
+        };
+        let this = this.set_ivars(AppState {
             activation_policy,
             default_menu,
             activate_ignoring_other_apps,
             close_requested_on_terminate,
+            document_delivery: document_delivery.map(Rc::downgrade).unwrap_or_default(),
             termination_queued: Cell::new(false),
             run_loop: RunLoop::main(mtm),
             event_handler: EventHandler::new(),
@@ -522,6 +575,14 @@ impl Drop for PendingDispatch<'_> {
         // Cleanup must also run while a callback unwinds; never panic a second time here.
         self.0.set(self.0.get().saturating_sub(1));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn open_document_selector_is_opt_in() {
+    let open = objc2::sel!(application:openURLs:);
+    assert!(ApplicationDelegate::class().instance_method(open).is_none());
+    assert!(DocumentApplicationDelegate::class().instance_method(open).is_some());
 }
 
 #[cfg(test)]
