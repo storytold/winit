@@ -39,6 +39,7 @@ input lives in `craft-tablet`).
 | W36 | `924c77b4` | Windows: an Alt code (Alt+0181 for µ) types its character; Windows sends it in `WM_CHAR` after Alt's key-up, which the keyboard builder dropped as IME text. It goes on a press of an unidentified key (as `VK_PACKET` is reported) with a release after it | none found; to be proposed | upstream release with an equivalent | pdfcraft#5746 |
 | W38 | `13a7f2f9` | macOS: the view answers `inputContext` with none while IME is not allowed, so AppKit shows no Caps Lock indicator over the window's content; the view's own code keeps the context (`text_input_context`) | none; to be proposed | upstream fix | storytold/vectorcraft#5907, storytold/winit PR #30 |
 | W43 | `33b17889` | Wayland: a frame callback pending for over 1 s on a window that had input, focus or a configure since no longer holds back `RedrawRequested` (a lost callback froze the window for good; hidden windows still wait) | none; to be proposed (upstream drops redraws while a callback is pending, `event_loop/mod.rs`) | upstream fix | storytold/gridcraft#1913, storytold/photocraft#5164, #2493; storytold/filmcraft#1584, storytold/lightcraft#718; TeXCraft |
+| W47 | this commit | Wayland (legacy fallback): when a compositor lacks `wp_cursor_shape_manager_v1`, resolve a readable XCursor theme if `default` is missing/dangling, clear stale `wp_viewport` destinations on named-cursor switches, retry `CursorIcon::Default` on missing shapes, and fall back to a built-in 16×22 `wl_shm` arrow if no XCursor files exist (`types/cursor_fallback.rs`, `seat/mod.rs`, `window/state.rs`) | none; legacy compatibility fallback | drop once Craft's Linux support floor moves past GNOME 46 / Plasma 5 LTS desktops (Ubuntu 24.04 LTS, Zorin OS 18, Debian 12) or an upstream winit release adds equivalent fallback | wordcraft#4049, wordcraft#8027, wordcraft#3456, photocraft#6239, lightcraft#1657 (`tests/pointer_patches.rs`) |
 
 Conflict resolved by hand: `wayland/seat/mod.rs` `remove_seat` keeps all three cleanups — cancel a
 file drag (W15), remove the seat from winit's clipboard (W15), destroy the seat's text input (W2).
@@ -291,3 +292,21 @@ KDE and Sway were not tested. Physical pointer-capability/seat removal and a liv
 compositor without pointer-gestures remain untested; scale/reset/cancellation policy
 is covered by the automated tests. Raw traces and the synthetic fixture are local
 verification artifacts, not repository assets.
+
+## Wayland legacy cursor fallback (W47)
+
+**Maintainer note on legacy scope:** Modern Wayland compositors advertise
+`wp_cursor_shape_manager_v1`, which draws named cursors server-side and bypasses this code
+entirely. Distros that already natively eliminate the invisible-cursor bug include **Ubuntu
+26.04 LTS** (GNOME 50), **Debian 13 "Trixie"** (GNOME 48 / Plasma 6.3), **Fedora 42–45**
+(GNOME 48–51 / Plasma 6), and rolling distros on GNOME ≥ 48, KDE Plasma 6 / KWin, Sway,
+Hyprland, or niri.
+
+This patch specifically bridges still-supported LTS desktops whose compositors predate
+`wp_cursor_shape_manager_v1` — notably **Ubuntu 24.04 LTS** (GNOME 46, supported to April
+2029), **Zorin OS 18** (GNOME 46, supported to June 2029), and **Debian 12 "Bookworm"**
+(GNOME 43 / Plasma 5.27, LTS to June 2028) — especially in Flatpak sandboxes where
+`/usr/share/icons` holds only `hicolor` or `default/index.theme` is a dangling symlink into
+`/etc/alternatives`. Because this adds legacy fallback code that will become obsolete as users
+move to GNOME 48+ / Plasma 6, it is isolated in `types/cursor_fallback.rs` with zero new
+dependencies and can be removed cleanly once those LTS baselines drop off the support matrix.

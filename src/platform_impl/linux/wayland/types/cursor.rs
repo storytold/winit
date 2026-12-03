@@ -28,32 +28,46 @@ pub struct CustomCursor {
 
 impl CustomCursor {
     pub(crate) fn new(pool: &mut SlotPool, image: &CursorImage) -> Self {
-        let (buffer, canvas) = pool
-            .create_buffer(
-                image.width as i32,
-                image.height as i32,
-                4 * (image.width as i32),
-                Format::Argb8888,
-            )
-            .unwrap();
+        Self::from_rgba(
+            pool,
+            &image.rgba,
+            image.width,
+            image.height,
+            image.hotspot_x,
+            image.hotspot_y,
+        )
+        .unwrap()
+    }
 
-        for (canvas_chunk, rgba) in canvas.chunks_exact_mut(4).zip(image.rgba.chunks_exact(4)) {
+    pub(crate) fn from_rgba(
+        pool: &mut SlotPool,
+        rgba: &[u8],
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+    ) -> Option<Self> {
+        let (buffer, canvas) = pool
+            .create_buffer(width as i32, height as i32, 4 * (width as i32), Format::Argb8888)
+            .ok()?;
+
+        for (canvas_chunk, pixel) in canvas.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
             // Alpha in buffer is premultiplied.
-            let alpha = rgba[3] as f32 / 255.;
-            let r = (rgba[0] as f32 * alpha) as u32;
-            let g = (rgba[1] as f32 * alpha) as u32;
-            let b = (rgba[2] as f32 * alpha) as u32;
-            let color = ((rgba[3] as u32) << 24) + (r << 16) + (g << 8) + b;
+            let alpha = pixel[3] as f32 / 255.;
+            let r = (pixel[0] as f32 * alpha) as u32;
+            let g = (pixel[1] as f32 * alpha) as u32;
+            let b = (pixel[2] as f32 * alpha) as u32;
+            let color = ((pixel[3] as u32) << 24) + (r << 16) + (g << 8) + b;
             let array: &mut [u8; 4] = canvas_chunk.try_into().unwrap();
             *array = color.to_le_bytes();
         }
 
-        CustomCursor {
+        Some(CustomCursor {
             buffer,
-            w: image.width as i32,
-            h: image.height as i32,
-            hotspot_x: image.hotspot_x as i32,
-            hotspot_y: image.hotspot_y as i32,
-        }
+            w: width as i32,
+            h: height as i32,
+            hotspot_x: hotspot_x as i32,
+            hotspot_y: hotspot_y as i32,
+        })
     }
 }
