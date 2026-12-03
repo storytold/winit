@@ -39,6 +39,7 @@ input lives in `craft-tablet`).
 | W36 | `924c77b4` | Windows: an Alt code (Alt+0181 for µ) types its character; Windows sends it in `WM_CHAR` after Alt's key-up, which the keyboard builder dropped as IME text. It goes on a press of an unidentified key (as `VK_PACKET` is reported) with a release after it | none found; to be proposed | upstream release with an equivalent | pdfcraft#5746 |
 | W38 | `13a7f2f9` | macOS: the view answers `inputContext` with none while IME is not allowed, so AppKit shows no Caps Lock indicator over the window's content; the view's own code keeps the context (`text_input_context`) | none; to be proposed | upstream fix | storytold/vectorcraft#5907, storytold/winit PR #30 |
 | W43 | `33b17889` | Wayland: a frame callback pending for over 1 s on a window that had input, focus or a configure since no longer holds back `RedrawRequested` (a lost callback froze the window for good; hidden windows still wait) | none; to be proposed (upstream drops redraws while a callback is pending, `event_loop/mod.rs`) | upstream fix | storytold/gridcraft#1913, storytold/photocraft#5164, #2493; storytold/filmcraft#1584, storytold/lightcraft#718; TeXCraft |
+| W45 | this branch | Wayland: forward surface-local drag coordinates from `wl_data_device` `enter`/`motion` as `WindowEvent::HoveredFileMoved(PhysicalPosition<f64>)` (scaled by the window's scale factor, frozen after drop) and emit `HoveredFileCancelled` on cancel or empty `text/uri-list` drop; adds a `WindowEvent` variant (not `#[non_exhaustive]`, paired with `storytold/egui#17`) | none; to be proposed with W15 (#4729) | same as W15 | storytold/photocraft#10225; storytold/winit#29 |
 
 Conflict resolved by hand: `wayland/seat/mod.rs` `remove_seat` keeps all three cleanups — cancel a
 file drag (W15), remove the seat from winit's clipboard (W15), destroy the seat's text input (W2).
@@ -291,3 +292,17 @@ KDE and Sway were not tested. Physical pointer-capability/seat removal and a liv
 compositor without pointer-gestures remain untested; scale/reset/cancellation policy
 is covered by the automated tests. Raw traces and the synthetic fixture are local
 verification artifacts, not repository assets.
+
+## W45: Wayland file drag coordinates (`WindowEvent::HoveredFileMoved`)
+
+Forwards surface-local drag coordinates from `wl_data_device::enter` and `wl_data_device::motion`
+in `src/platform_impl/linux/wayland/seat/dnd.rs` as
+`WindowEvent::HoveredFileMoved(PhysicalPosition<f64>)` scaled by the target window's scale factor
+(`storytold/photocraft#10225`). Motion after `drop_performed` is ignored so the final drop position
+stays frozen while `text/uri-list` is read, and cancelling an active file drag or completing a
+`text/uri-list` drop with no local `file://` URIs emits `WindowEvent::HoveredFileCancelled` so
+downstream integrations do not leak drag coordinates into later drags.
+
+**API note:** `WindowEvent` is not `#[non_exhaustive]`, so downstream exhaustive matches on
+`WindowEvent` need a `WindowEvent::HoveredFileMoved` arm (`storytold/egui#17` updates
+`egui-winit`).
