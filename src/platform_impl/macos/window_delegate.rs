@@ -85,6 +85,11 @@ pub(crate) struct State {
 
     window: Retained<WinitWindow>,
 
+    /// The window's `WinitView`, kept from when it was made: the app may put it in a view of
+    /// its own (macOS 26's `NSGlassEffectView` holds its content so), and then the window's
+    /// `contentView` is no longer it. Kept as an `NSView` (`WinitView` has no `Debug`).
+    view: Retained<NSView>,
+
     // During `windowDidResize`, we use this to only send Moved if the position changed.
     //
     // This is expressed in desktop coordinates, and flipped to match Winit's coordinate system.
@@ -719,9 +724,12 @@ impl WindowDelegate {
             unsafe { window.setAppearance(Some(&appearance)) };
         }
 
+        // `new_window` made a `WinitView` the window's content view.
+        let view = window.contentView().unwrap();
         let delegate = mtm.alloc().set_ivars(State {
             app_delegate: app_delegate.retain(),
             window: window.retain(),
+            view,
             previous_position: Cell::new(flip_window_screen_coordinates(window.frame())),
             previous_scale_factor: Cell::new(scale_factor),
             resize_increments: Cell::new(resize_increments),
@@ -804,8 +812,8 @@ impl WindowDelegate {
 
     #[track_caller]
     pub(super) fn view(&self) -> Retained<WinitView> {
-        // SAFETY: The view inside WinitWindow is always `WinitView`
-        unsafe { Retained::cast(self.window().contentView().unwrap()) }
+        // SAFETY: the view kept is the `WinitView` `new_window` made (see `State::view`).
+        unsafe { Retained::cast(self.ivars().view.clone()) }
     }
 
     #[track_caller]

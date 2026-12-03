@@ -63,3 +63,6 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On macOS, winit keeps a window's view itself instead of reading the window's `contentView` back,
+  so an application can put that view inside one of its own (macOS 26's `NSGlassEffectView` holds
+  its content so) without winit treating the outer view as its own.
