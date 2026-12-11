@@ -14,6 +14,7 @@ mod ime_startup;
 mod menu;
 mod monitor;
 mod observer;
+mod open_document;
 mod view;
 mod window;
 mod window_delegate;
@@ -26,6 +27,7 @@ pub(crate) use self::event_loop::{
     PlatformSpecificEventLoopAttributes,
 };
 pub(crate) use self::monitor::{MonitorHandle, VideoModeHandle};
+pub use self::open_document::OpenDocumentError;
 pub(crate) use self::window::WindowId;
 pub(crate) use self::window_delegate::PlatformSpecificWindowAttributes;
 use crate::event::DeviceId as RootDeviceId;
