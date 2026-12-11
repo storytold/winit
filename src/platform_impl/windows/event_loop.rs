@@ -2560,8 +2560,13 @@ unsafe fn public_window_callback_inner(
                 }
                 result = ProcResult::Value(0);
             } else if msg == TASKBAR_CREATED.get() {
-                let window_state = userdata.window_state_lock();
-                unsafe { set_skip_taskbar(window, window_state.skip_taskbar) };
+                // Copy the flag out and release the lock before the call: `set_skip_taskbar` is a
+                // cross-process COM call (`ITaskbarList`) to Explorer, and while it waits this
+                // thread pumps sent messages. A second `TaskbarCreated` arriving then re-enters
+                // this procedure, and with the guard still held it blocks forever on the
+                // non-reentrant mutex (the window thread hangs).
+                let skip_taskbar = userdata.window_state_lock().skip_taskbar;
+                unsafe { set_skip_taskbar(window, skip_taskbar) };
                 result = ProcResult::DefWindowProc(wparam);
             } else {
                 result = ProcResult::DefWindowProc(wparam);
