@@ -102,3 +102,7 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On macOS, fix an abort on Touch Bar Macs when a window leaves full screen or is dropped:
+  AppKit's Touch Bar finder threw an uncaught exception from
+  `-[_NSTouchBarFinderObservation invalidate]`. Dropping a window now hides it and closes it on
+  the next run-loop turn, and that exception is caught and logged.

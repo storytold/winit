@@ -226,6 +226,8 @@ impl<T> EventLoop<T> {
         let mtm = MainThreadMarker::new()
             .expect("on macOS, `EventLoop` must be created on the main thread!");
 
+        guard_touch_bar_finder();
+
         // Initialize the application (if it has not already been).
         let app = NSApplication::sharedApplication(mtm);
 
@@ -527,4 +529,53 @@ impl<T> EventLoopProxy<T> {
         }
         Ok(())
     }
+}
+
+/// On Touch Bar Macs, AppKit's Touch Bar finder sometimes removes a KVO observer that is already
+/// gone (`-[_NSTouchBarFinderObservation invalidate]`) when a window leaves full screen or closes
+/// mid display cycle. The uncaught Objective-C exception aborts the app. Wrap that private method
+/// so the exception is caught and logged; the observation is being torn down anyway.
+fn guard_touch_bar_finder() {
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::Once;
+
+    use objc2::runtime::{AnyObject, Sel};
+
+    static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    static ONCE: Once = Once::new();
+
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn class_getInstanceMethod(cls: *mut c_void, sel: Sel) -> *mut c_void;
+        fn method_setImplementation(method: *mut c_void, imp: *const c_void) -> *const c_void;
+    }
+
+    extern "C" fn invalidate(this: *mut AnyObject, cmd: Sel) {
+        let original = ORIGINAL.load(Ordering::Acquire);
+        if original.is_null() {
+            return;
+        }
+        let original: extern "C" fn(*mut AnyObject, Sel) =
+            unsafe { std::mem::transmute(original) };
+        let result = unsafe {
+            objc2::exception::catch(std::panic::AssertUnwindSafe(|| original(this, cmd)))
+        };
+        if let Err(exception) = result {
+            tracing::warn!("ignored AppKit Touch Bar exception: {exception:?}");
+        }
+    }
+
+    ONCE.call_once(|| unsafe {
+        let cls = objc_getClass(c"_NSTouchBarFinderObservation".as_ptr());
+        if cls.is_null() {
+            return;
+        }
+        let method = class_getInstanceMethod(cls, objc2::sel!(invalidate));
+        if method.is_null() {
+            return;
+        }
+        let previous = method_setImplementation(method, invalidate as *const c_void);
+        ORIGINAL.store(previous as *mut c_void, Ordering::Release);
+    });
 }
