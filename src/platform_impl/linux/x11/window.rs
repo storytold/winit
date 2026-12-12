@@ -15,7 +15,7 @@ use x11rb::protocol::{randr, xinput};
 use crate::cursor::{Cursor, CustomCursor as RootCustomCursor};
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
-use crate::event::{Event, InnerSizeWriter, WindowEvent};
+use crate::event::{DeviceId, Event, InnerSizeWriter, WindowEvent};
 use crate::event_loop::AsyncRequestSerial;
 use crate::platform::x11::WindowType;
 use crate::platform_impl::x11::atoms::*;
@@ -38,7 +38,7 @@ use super::{
 
 #[derive(Debug)]
 pub struct SharedState {
-    pub cursor_pos: Option<(f64, f64)>,
+    cursor_pos: Option<(DeviceId, PhysicalPosition<f64>)>,
     pub size: Option<(u32, u32)>,
     pub position: Option<(i32, i32)>,
     pub inner_position: Option<(i32, i32)>,
@@ -103,6 +103,33 @@ impl SharedState {
             cursor_hittest: None,
         })
     }
+
+    // Two XInput master pointers can be at the same point. A press has a device ID but
+    // no position, so one pointer's enter must not hide the other's motion to that point.
+    pub(super) fn update_cursor_position(
+        &mut self,
+        device_id: DeviceId,
+        position: PhysicalPosition<f64>,
+    ) -> bool {
+        util::maybe_change(&mut self.cursor_pos, (device_id, position))
+    }
+}
+
+#[test]
+fn a_motion_to_where_another_pointer_entered_is_not_a_repeat() {
+    let mut state = SharedState::new(X11MonitorHandle::dummy(), &WindowAttributes::default())
+        .into_inner()
+        .unwrap();
+    let first = super::mkdid(2);
+    let second = super::mkdid(8);
+    let start = PhysicalPosition::new(64.0, 52.0);
+    let elsewhere = PhysicalPosition::new(171.0, 113.0);
+
+    state.update_cursor_position(first, start);
+    assert!(state.update_cursor_position(first, elsewhere));
+    state.update_cursor_position(second, start);
+    assert!(state.update_cursor_position(first, start));
+    assert!(!state.update_cursor_position(first, start));
 }
 
 unsafe impl Send for UnownedWindow {}

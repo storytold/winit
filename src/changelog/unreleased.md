@@ -64,6 +64,5 @@ changelog entry.
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
 - On X11, a cursor motion back to where the cursor last moved before it left the window is no
-  longer dropped: entering the window, gaining focus and the first touch now set the position
-  later motions are compared with, so a press after such a motion no longer comes at the position
-  reported before it.
+  longer dropped, even if another pointer entered at that position. Entering the window, gaining
+  focus and the first touch now record both the pointer and the position for the next motion.
