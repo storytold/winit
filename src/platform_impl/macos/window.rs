@@ -1,7 +1,8 @@
 #![allow(clippy::unnecessary_cast)]
 
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::{declare_class, mutability, ClassType, DeclaredClass};
+use objc2::runtime::AnyObject;
+use objc2::{declare_class, msg_send, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{NSResponder, NSWindow};
 use objc2_foundation::{MainThreadBound, MainThreadMarker, NSObject};
 
@@ -18,7 +19,32 @@ pub(crate) struct Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        self.window.get_on_main(|window| autoreleasepool(|_| window.close()))
+        // On Touch Bar Macs, closing the window here (while AppKit's run loop is mid-cycle)
+        // leaves the Touch Bar finder observing a responder that is gone; in the next display
+        // cycle `-[_NSTouchBarFinderObservation invalidate]` throws and the app aborts.
+        // Take the view out of the responder chain and hide the window now, and close it on
+        // the next run-loop turn, after the display cycle has run.
+        // The delegate is freed with `self`, so the deferred `close` must not reach it. Run its
+        // close bookkeeping (IME, pending fullscreen toggle, exclusive display) now instead.
+        self.delegate.get_on_main(|delegate| unsafe {
+            let _: () = msg_send![&**delegate, windowWillClose: std::ptr::null::<AnyObject>()];
+        });
+        self.window.get_on_main(|window| {
+            autoreleasepool(|_| {
+                window.setDelegate(None);
+                let _ = window.makeFirstResponder(None);
+                window.orderOut(None);
+                // `performSelector:afterDelay:` retains the window until `close` has run.
+                unsafe {
+                    let _: () = msg_send![
+                        &**window,
+                        performSelector: sel!(close),
+                        withObject: std::ptr::null::<AnyObject>(),
+                        afterDelay: 0.0f64
+                    ];
+                }
+            })
+        })
     }
 }
 
