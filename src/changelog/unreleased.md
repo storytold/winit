@@ -90,6 +90,10 @@ changelog entry.
   it leaves fullscreen. When the window is created with borderless fullscreen on the current
   monitor while it is on no monitor, a later failed fullscreen enter is no longer retried as the
   initial fullscreen.
+- On macOS, `Window::set_visible(false)` on a window in native fullscreen, or entering or leaving
+  it, leaves fullscreen first and hides the window once it is windowed. The window left a black
+  fullscreen space behind, or came back empty at the end of the exit animation. If the exit fails,
+  the window stays on screen.
 - On Windows, keys held when a menu opens (the window menu that Alt+Space opens, a menu bar or a
   popup menu) get a synthetic release and the modifiers are cleared, as when the window loses
   focus. The menu takes their key-ups, so Alt and Space stayed pressed after it closed. A key

@@ -221,6 +221,32 @@ fn fullscreen_pending(
     fullscreen_recorded || fullscreen_change_must_wait(in_fullscreen_transition, toggle)
 }
 
+/// What becomes of a hide that `set_visible(false)` left waiting for fullscreen to end
+/// (`hide_after_fullscreen`).
+#[derive(Debug, PartialEq)]
+enum PendingHide {
+    /// A native transition waits or runs: decide when it ends, fails or times out.
+    Wait,
+    /// The window is windowed and nothing waits: order it out now.
+    Hide,
+    /// The window is still fullscreen and nothing waits: the exit failed or was replaced by a
+    /// change back into fullscreen. Ordered out now, the window would leave its fullscreen space
+    /// behind, black, so it stays on screen.
+    Drop,
+}
+
+/// Decides a waiting hide from whether a native transition waits or runs
+/// (`fullscreen_change_must_wait`) and whether the window is fullscreen.
+fn pending_hide(transition_pending: bool, window_is_fullscreen: bool) -> PendingHide {
+    if transition_pending {
+        PendingHide::Wait
+    } else if window_is_fullscreen {
+        PendingHide::Drop
+    } else {
+        PendingHide::Hide
+    }
+}
+
 /// Where a toggle whose transition didn't start in time left the window.
 #[derive(Debug, PartialEq)]
 enum UnstartedToggle {
@@ -411,6 +437,11 @@ pub(crate) struct State {
     // `target_fullscreen`, as during a transition. Also holds an exit from exclusive fullscreen
     // that `set_fullscreen` didn't ask for, until it ends or fails.
     fullscreen_toggle: FullscreenToggleState,
+    // Set by `set_visible(false)` on a window that is fullscreen or whose native transition waits
+    // or runs. Ordered out then, the window left its fullscreen space behind, black, or AppKit
+    // ordered it back in at the end of the exit animation, empty. The window leaves fullscreen
+    // first and `settle_hide_after_fullscreen` orders it out once it is windowed.
+    hide_after_fullscreen: Cell<bool>,
     standard_frame: Cell<Option<NSRect>>,
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
@@ -447,6 +478,7 @@ declare_class!(
             // Cancel the pending fullscreen timeout or retry.
             let toggle = self.finish_fullscreen_toggle();
             self.ivars().target_fullscreen.replace(None);
+            self.ivars().hide_after_fullscreen.set(false);
             let recorded = RecordedFullscreen::of(self.ivars().fullscreen.borrow().as_ref());
             if let Some(cleanup) = fullscreen_cleanup_on_close(toggle, recorded) {
                 match cleanup {
@@ -628,6 +660,7 @@ declare_class!(
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
+            self.settle_hide_after_fullscreen();
         }
 
         /// Invoked when exited fullscreen
@@ -641,6 +674,7 @@ declare_class!(
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
+            self.settle_hide_after_fullscreen();
         }
 
         /// Invoked when fail to enter fullscreen
@@ -684,6 +718,7 @@ declare_class!(
                 },
                 AfterFailedEnter::Abandon => self.abandon_fullscreen_enter(presentation_options),
             }
+            self.settle_hide_after_fullscreen();
         }
 
         /// Invoked when the transition out of fullscreen fails. The window stays fullscreen.
@@ -698,6 +733,7 @@ declare_class!(
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
+            self.settle_hide_after_fullscreen();
         }
 
         // Invoked when the occlusion state of the window changes
@@ -821,6 +857,7 @@ declare_class!(
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
+            self.settle_hide_after_fullscreen();
         }
 
         /// Sent half a second after the initial fullscreen transition failed: sends the toggle
@@ -838,6 +875,7 @@ declare_class!(
                     self.abandon_fullscreen_enter(toggle.presentation_options)
                 },
             }
+            self.settle_hide_after_fullscreen();
         }
 
         #[method(observeValueForKeyPath:ofObject:change:context:)]
@@ -1140,6 +1178,7 @@ impl WindowDelegate {
             fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
+            hide_after_fullscreen: Cell::new(false),
             fullscreen_toggle: FullscreenToggleState::default(),
             standard_frame: Cell::new(None),
             is_simple_fullscreen: Cell::new(false),
@@ -1317,9 +1356,50 @@ impl WindowDelegate {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        match visible {
-            true => self.window().makeKeyAndOrderFront(None),
-            false => self.window().orderOut(None),
+        let ivars = self.ivars();
+        if visible {
+            // Showing the window cancels a hide that waits for fullscreen to end.
+            ivars.hide_after_fullscreen.set(false);
+            self.window().makeKeyAndOrderFront(None);
+            return;
+        }
+        let transition_pending = fullscreen_change_must_wait(
+            ivars.in_fullscreen_transition.get(),
+            &ivars.fullscreen_toggle,
+        );
+        let window_is_fullscreen = self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
+        if transition_pending || window_is_fullscreen {
+            // See `hide_after_fullscreen`. While a transition waits or runs, `set_fullscreen`
+            // makes the exit the change that waits for it.
+            ivars.hide_after_fullscreen.set(true);
+            self.set_fullscreen(None);
+            self.settle_hide_after_fullscreen();
+            return;
+        }
+        self.window().orderOut(None);
+    }
+
+    /// Orders out a window that `set_visible(false)` left waiting for fullscreen to end, once it
+    /// is windowed and no native transition waits or runs (`pending_hide`). Called when a
+    /// transition ends, fails or times out, after the change waiting in `target_fullscreen` is
+    /// made.
+    fn settle_hide_after_fullscreen(&self) {
+        let ivars = self.ivars();
+        if !ivars.hide_after_fullscreen.get() {
+            return;
+        }
+        let transition_pending = fullscreen_change_must_wait(
+            ivars.in_fullscreen_transition.get(),
+            &ivars.fullscreen_toggle,
+        );
+        let window_is_fullscreen = self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
+        match pending_hide(transition_pending, window_is_fullscreen) {
+            PendingHide::Wait => (),
+            PendingHide::Hide => {
+                ivars.hide_after_fullscreen.set(false);
+                self.window().orderOut(None);
+            },
+            PendingHide::Drop => ivars.hide_after_fullscreen.set(false),
         }
     }
 
@@ -2750,6 +2830,18 @@ mod tests {
         assert_eq!(maximize_action(false, true, is_zoomed(false)), MaximizeAction::Zoom);
         assert_eq!(maximize_action(false, false, is_zoomed(true)), MaximizeAction::Zoom);
         assert_eq!(zoom_reads.get(), 4);
+    }
+
+    #[test]
+    fn a_hide_waits_for_the_transition_then_orders_out_only_a_windowed_window() {
+        // Waits while a transition runs or a toggle waits, whether the window is fullscreen yet
+        // or not.
+        assert_eq!(pending_hide(true, true), PendingHide::Wait);
+        assert_eq!(pending_hide(true, false), PendingHide::Wait);
+        assert_eq!(pending_hide(false, false), PendingHide::Hide);
+        // A failed or replaced exit leaves the window fullscreen: hidden, it would leave a black
+        // fullscreen space behind.
+        assert_eq!(pending_hide(false, true), PendingHide::Drop);
     }
 
     /// Checks when a fullscreen change must wait for a toggle or retry.
