@@ -4,6 +4,7 @@ mod callbacks;
 mod context;
 mod inner;
 mod input_method;
+pub(crate) mod watchdog;
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;

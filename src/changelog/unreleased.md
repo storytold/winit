@@ -102,3 +102,9 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On X11, an input method that takes key presses and never answers (a registered XIM server that
+  does not work, such as ibus in Wayland mode under XWayland) no longer swallows all typing. When
+  a key press that would produce text was taken by the input method and no commit or preedit
+  callback arrived for 150 ms, the window's key presses are handled without the input method and
+  the lost key is delivered, until the input method answers or is enabled again. The check runs
+  when the next event arrives, so the first key is delivered with the next key press.

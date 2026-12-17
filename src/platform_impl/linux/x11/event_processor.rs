@@ -29,7 +29,12 @@ use crate::event_loop::ActiveEventLoop as RootAEL;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::common::xkb::{self, XkbState};
 use crate::platform_impl::platform::common::xkb::Context;
-use crate::platform_impl::platform::x11::ime::{CompositionState, ImeEventReceiver, ImeRequest};
+use crate::platform_impl::platform::x11::ime::watchdog::{
+    classify_key, KeyClass, KeyId, XimWatchdog, XIM_SILENCE_TIMEOUT,
+};
+use crate::platform_impl::platform::x11::ime::{
+    CompositionState, ImeEvent, ImeEventReceiver, ImeRequest,
+};
 use crate::platform_impl::platform::x11::ActiveEventLoop;
 use crate::platform_impl::platform::ActiveEventLoop as PlatformActiveEventLoop;
 use crate::platform_impl::x11::atoms::*;
@@ -73,6 +78,8 @@ pub struct EventProcessor {
     pub xfiltered_modifiers: VecDeque<u8>,
     pub xmodmap: util::ModifierKeymap,
     pub(crate) ime_compositions: CompositionState,
+    /// Detects an input method that takes keys and never answers (storytold/wordcraft#10294).
+    pub(crate) xim_watchdog: XimWatchdog<XKeyEvent>,
     /// The latest IME spot requested for each window, not yet sent to the input method.
     pub ime_spots: HashMap<XWindow, (i16, i16)>,
     /// Until when the input method may still be answering the keys it was given.
@@ -81,6 +88,13 @@ pub struct EventProcessor {
 
 /// How long after its last message an input method is taken to have finished answering a key.
 const IME_SETTLE_TIME: Duration = Duration::from_millis(100);
+
+/// The identity of a key event, which an input method keeps when it forwards the key back.
+// The casts only differ from the field types on some targets.
+#[allow(clippy::unnecessary_cast)]
+fn key_id(key: &XKeyEvent) -> KeyId {
+    KeyId { keycode: key.keycode as u32, time: key.time as u64 }
+}
 
 impl EventProcessor {
     /// Sends the queued IME spots once the input method has gone quiet.
@@ -142,6 +156,16 @@ impl EventProcessor {
     {
         while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
             let window_id = mkwid(window as xproto::Window);
+            match &event {
+                // The input method called back: it is alive.
+                ImeEvent::Start | ImeEvent::Update(..) | ImeEvent::End => {
+                    self.xim_watchdog.activity(window)
+                },
+                // Enabled again or recreated: start over.
+                ImeEvent::Enabled | ImeEvent::Disabled => self.xim_watchdog.reset(window),
+                // Our own request, not a sign of anything.
+                ImeEvent::Reset { .. } => {},
+            }
             for event in self.ime_compositions.handle(window, event).into_iter().flatten() {
                 callback(&self.target, Event::WindowEvent { window_id, event });
             }
@@ -192,6 +216,32 @@ impl EventProcessor {
         self.send_ime_spots();
     }
 
+    /// What the key press says about the input method if it filtered it.
+    fn classify_key_event(&self, key: &XKeyEvent) -> KeyClass {
+        let wt = Self::window_target(&self.target);
+        let mut key = *key;
+        let mut keysym: c_ulong = 0;
+        let mut buffer = [0 as c_char; 16];
+        let count = unsafe {
+            (wt.xconn.xlib.XLookupString)(
+                &mut key,
+                buffer.as_mut_ptr(),
+                buffer.len() as c_int,
+                &mut keysym,
+                std::ptr::null_mut(),
+            )
+        };
+        // Printable text: something that isn't a control character.
+        let produces_text = count > 0 && (buffer[0] as u8) >= 0x20 && (buffer[0] as u8) != 0x7f;
+        classify_key(
+            keysym as u64,
+            produces_text,
+            key.state & xlib::ShiftMask != 0,
+            key.state & xlib::ControlMask != 0,
+            key.state & (xlib::Mod1Mask | xlib::Mod4Mask) != 0,
+        )
+    }
+
     /// XFilterEvent tells us when an event has been discarded by the input method.
     /// Specifically, this involves all of the KeyPress events in compose/pre-edit sequences,
     /// along with an extra copy of the KeyRelease events. This also prevents backspace and
@@ -221,11 +271,48 @@ impl EventProcessor {
             let wt = Self::window_target(&self.target);
             let ime = wt.ime.as_ref();
             let window = self.active_window.map(|window| window as XWindow);
-            let forward_to_ime = ime
+            let mut forward_to_ime = ime
                 .and_then(|ime| window.map(|window| ime.borrow().is_ime_allowed(window)))
                 .unwrap_or(false);
 
+            // An input method that took a key and never answered is bypassed for the window,
+            // and the key it took is handled as if the input method wasn't there. This is
+            // checked when the next key press arrives, since the loop doesn't wake without an
+            // event.
+            if let (true, Some(window), xlib::KeyPress) = (forward_to_ime, window, event_type) {
+                let key: &XKeyEvent = xev.as_ref();
+                let id = key_id(key);
+                let composing = self.ime_compositions.is_composing(window);
+                if let Some(dead) =
+                    self.xim_watchdog.key_arrived(window, Instant::now(), composing, id)
+                {
+                    if dead.first_warning {
+                        tracing::warn!(
+                            "the input method took a key press and did not answer within {:?}; \
+                             sending key presses to the window without it until it answers again \
+                             (storytold/wordcraft#10294)",
+                            XIM_SILENCE_TIMEOUT
+                        );
+                    }
+                    let mut replay = dead.replay;
+                    self.xinput_key_input(&mut replay, ElementState::Pressed, &mut callback);
+                    // The release of the replayed key was filtered and never seen.
+                    self.held_key_press = None;
+                }
+                forward_to_ime = self.xim_watchdog.should_filter(window);
+            }
+
             let filtered = forward_to_ime && self.filter_event(xev);
+            if let (Some(window), xlib::KeyPress) = (window, event_type) {
+                if filtered {
+                    let key: &XKeyEvent = xev.as_ref();
+                    let class = self.classify_key_event(key);
+                    let id = key_id(key);
+                    self.xim_watchdog.key_filtered(window, Instant::now(), class, id, *key);
+                } else {
+                    self.xim_watchdog.key_unfiltered(window);
+                }
+            }
             if filtered {
                 let xev: &XKeyEvent = xev.as_ref();
                 if self.xmodmap.is_modifier(xev.keycode as u8) {
@@ -896,6 +983,7 @@ impl EventProcessor {
         let window_id = mkwid(window);
 
         self.ime_compositions.end(window as XWindow);
+        self.xim_watchdog.remove(window as XWindow);
 
         // In the event that the window's been destroyed without being dropped first, we
         // cleanup again here.
@@ -1062,6 +1150,8 @@ impl EventProcessor {
             wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(window as XWindow))
         {
             let written = wt.xconn.lookup_utf8(ic, xev);
+            // An event that reaches the input context's lookup comes from the input method.
+            self.xim_watchdog.activity(window as XWindow);
             if !written.is_empty() {
                 let event = Event::WindowEvent {
                     window_id,
@@ -1390,6 +1480,8 @@ impl EventProcessor {
         if let Some(ime) = wt.ime.as_ref() {
             ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
         }
+
+        self.xim_watchdog.focus_lost(window as XWindow);
 
         if self.active_window.take() == Some(window) {
             let window_id = mkwid(window);

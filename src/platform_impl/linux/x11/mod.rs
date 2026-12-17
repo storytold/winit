@@ -329,6 +329,7 @@ impl<T: 'static> EventLoop<T> {
             active_window: None,
             modifiers: Default::default(),
             ime_compositions: Default::default(),
+            xim_watchdog: Default::default(),
             ime_spots: HashMap::new(),
             ime_busy_until: None,
         };
