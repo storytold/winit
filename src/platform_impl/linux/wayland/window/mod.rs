@@ -428,6 +428,20 @@ impl Window {
     }
 
     #[inline]
+    pub fn set_client_inset(&self, inset: u32) {
+        let mut state = self.window_state.lock().unwrap();
+        if state.set_client_inset(inset) {
+            drop(state);
+            self.request_redraw();
+        }
+    }
+
+    #[inline]
+    pub fn client_inset(&self) -> u32 {
+        self.window_state.lock().unwrap().client_inset()
+    }
+
+    #[inline]
     pub fn set_window_level(&self, _level: WindowLevel) {}
 
     #[inline]

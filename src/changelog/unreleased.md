@@ -51,6 +51,9 @@ changelog entry.
   a second one.
 - On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
   support the pointer gestures protocol.
+- On Wayland, add `WindowExtWayland::set_client_inset` and `client_inset`: a window without
+  decorations that draws its own frame can keep a band around its surface for its shadow, and the
+  compositor snaps, tiles and maximizes it by its visible edge.
 
 ### Changed
 
