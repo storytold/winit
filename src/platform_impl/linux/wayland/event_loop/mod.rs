@@ -540,6 +540,9 @@ impl<T: 'static> EventLoop<T> {
                     mem::drop(window_requests.remove(window_id));
                     mem::drop(state.windows.get_mut().remove(window_id));
                     clear_ime_batch_for_window(&state.seats, *window_id);
+                    for seat_state in state.seats.values() {
+                        seat_state.forget_pointer_modifiers(*window_id);
+                    }
                     state.clipboard.remove_window(crate::window::WindowId(*window_id));
                     return Some(WindowEvent::Destroyed);
                 }

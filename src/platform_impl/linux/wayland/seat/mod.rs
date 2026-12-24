@@ -19,6 +19,7 @@ use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 
 use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
+use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::window::state::TextInputLeft;
 use crate::platform_impl::wayland::WindowId;
@@ -26,6 +27,7 @@ use crate::platform_impl::wayland::WindowId;
 mod dnd;
 mod keyboard;
 mod pointer;
+mod pointer_modifiers;
 mod text_input;
 mod touch;
 
@@ -39,6 +41,7 @@ pub use text_input::{
 pub(crate) use text_input::{reset_ime_with_fence, TextInputData};
 
 use keyboard::{KeyboardData, KeyboardState};
+use pointer_modifiers::PointerModifiers;
 use text_input::push_ime_teardown;
 use touch::TouchPoint;
 
@@ -71,6 +74,9 @@ pub struct WinitSeatState {
     /// Whether we have pending modifiers.
     modifiers_pending: bool,
 
+    /// PdfCraft patch (#11000): the modifiers of the window under the pointer.
+    pointer_modifiers: PointerModifiers<WindowId>,
+
     /// The data device bound on the seat, which receives file drags.
     data_device: Option<DataDevice>,
 
@@ -81,6 +87,46 @@ pub struct WinitSeatState {
 impl WinitSeatState {
     pub fn new(data_device: Option<DataDevice>) -> Self {
         Self { data_device, ..Default::default() }
+    }
+
+    /// The window with this seat's keyboard focus.
+    fn keyboard_focus(&self) -> Option<WindowId> {
+        self.keyboard_state.as_ref()?.keyboard.data::<KeyboardData>()?.focused_window()
+    }
+
+    /// The window under this seat's pointer.
+    fn pointer_focus(&self) -> Option<WindowId> {
+        self.pointer.as_ref()?.pointer().winit_data().focused_window()
+    }
+
+    /// Sends the modifiers to `pointer`, the window under the pointer, if it needs them for its
+    /// pointer input. `entered` is the serial of the `wl_pointer.enter` being handled.
+    fn send_pointer_modifiers(
+        &self,
+        pointer: Option<WindowId>,
+        entered: Option<u32>,
+        events_sink: &mut EventSink,
+    ) {
+        let recipient = self.pointer_modifiers.recipient(self.keyboard_focus(), pointer, entered);
+        if let Some(window_id) = recipient {
+            events_sink
+                .push_window_event(WindowEvent::ModifiersChanged(self.modifiers.into()), window_id);
+        }
+    }
+
+    /// Resets the window that got the modifiers for its pointer input.
+    fn reset_pointer_modifiers(&self, events_sink: &mut EventSink) {
+        if let Some(window_id) = self.pointer_modifiers.take_reset(self.keyboard_focus()) {
+            events_sink.push_window_event(
+                WindowEvent::ModifiersChanged(ModifiersState::empty().into()),
+                window_id,
+            );
+        }
+    }
+
+    /// Drops the modifiers state of a window that is being destroyed.
+    pub(crate) fn forget_pointer_modifiers(&self, window_id: WindowId) {
+        self.pointer_modifiers.forget(window_id);
     }
 }
 
@@ -211,6 +257,8 @@ impl SeatHandler for WinitState {
                 }
             },
             SeatCapability::Pointer => {
+                seat_state.reset_pointer_modifiers(&mut self.events_sink);
+
                 if let Some(relative_pointer) = seat_state.relative_pointer.take() {
                     relative_pointer.destroy();
                 }
@@ -232,6 +280,8 @@ impl SeatHandler for WinitState {
                 }
             },
             SeatCapability::Keyboard => {
+                seat_state.pointer_modifiers.invalidate();
+                seat_state.reset_pointer_modifiers(&mut self.events_sink);
                 seat_state.keyboard_state = None;
                 self.on_keyboard_destroy(&seat.id());
             },
@@ -275,6 +325,9 @@ impl SeatHandler for WinitState {
         }
         self.cancel_file_drag(&seat.id());
         self.clipboard.remove_seat(&seat.id());
+        if let Some(seat_state) = self.seats.get(&seat.id()) {
+            seat_state.reset_pointer_modifiers(&mut self.events_sink);
+        }
         let removed_text_input =
             self.seats.remove(&seat.id()).and_then(|mut seat| seat.text_input.take());
         if let Some(text_input) = removed_text_input {
