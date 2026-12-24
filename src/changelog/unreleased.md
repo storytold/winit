@@ -107,3 +107,5 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On X11, files dropped before their source has sent the list of them are no longer lost, and the
+  list of an earlier drag is no longer taken for that of a later one.

@@ -38,6 +38,59 @@ impl From<io::Error> for DndDataParseError {
     }
 }
 
+/// The one request for a drag's files: they come in an answer of their own, which may be after the
+/// drop, after the drag left, or never.
+#[derive(Debug, Default)]
+pub struct Transfer {
+    /// The window they were asked for, the time the request was made with, and the property the
+    /// answer goes in.
+    asked: Option<(xproto::Window, xproto::Timestamp, xproto::Atom)>,
+    /// They were dropped before they came: the drop is made once they do.
+    pub dropped: bool,
+}
+
+impl Transfer {
+    /// Whether to ask for the files now: once a drag, as each answer reports them again.
+    pub fn ask(
+        &mut self,
+        window: xproto::Window,
+        time: xproto::Timestamp,
+        property: xproto::Atom,
+    ) -> bool {
+        let first = self.asked.is_none();
+        self.asked.get_or_insert((window, time, property));
+        first
+    }
+
+    /// Whether the files were asked for and haven't come yet.
+    pub fn is_waiting(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// Whether an answer is to this drag's request, not to one before it. Each request has one
+    /// answer. It names the request's property, or none when the source couldn't give the files;
+    /// some sources leave out the time.
+    pub fn take_answer(
+        &mut self,
+        window: xproto::Window,
+        time: xproto::Timestamp,
+        property: xproto::Atom,
+    ) -> bool {
+        let ours = self.asked.is_some_and(|(of, at, into)| {
+            let given = property == into && (time == at || time == x11rb::CURRENT_TIME);
+            let refused = property == x11rb::NONE && time == at;
+            of == window && (given || refused)
+        });
+        if ours {
+            self.asked = None;
+        }
+        ours
+    }
+}
+
+/// How many requests in a row have a property of their own.
+const PROPERTIES: usize = 8;
+
 pub struct Dnd {
     xconn: Arc<XConnection>,
     // Populated by XdndEnter event handler
@@ -47,11 +100,30 @@ pub struct Dnd {
     pub source_window: Option<xproto::Window>,
     // Populated by SelectionNotify event handler (triggered by XdndPosition event handler)
     pub result: Option<Result<Vec<PathBuf>, DndDataParseError>>,
+    pub transfer: Transfer,
+    /// Where the answers go, in turn: in one property, the late answer to a cancelled drag could
+    /// replace the next drag's before it's read.
+    properties: [xproto::Atom; PROPERTIES],
+    requests: usize,
 }
 
 impl Dnd {
     pub fn new(xconn: Arc<XConnection>) -> Result<Self, X11Error> {
-        Ok(Dnd { xconn, version: None, type_list: None, source_window: None, result: None })
+        let mut properties = [x11rb::NONE; PROPERTIES];
+        for (i, property) in properties.iter_mut().enumerate() {
+            let name = format!("_WINIT_DND_FILES_{i}");
+            *property = xconn.xcb_connection().intern_atom(false, name.as_bytes())?.reply()?.atom;
+        }
+        Ok(Dnd {
+            xconn,
+            version: None,
+            type_list: None,
+            source_window: None,
+            result: None,
+            transfer: Transfer::default(),
+            properties,
+            requests: 0,
+        })
     }
 
     pub fn reset(&mut self) {
@@ -59,6 +131,7 @@ impl Dnd {
         self.type_list = None;
         self.source_window = None;
         self.result = None;
+        self.transfer = Transfer::default();
     }
 
     pub unsafe fn send_status(
@@ -121,26 +194,27 @@ impl Dnd {
         )
     }
 
-    pub unsafe fn convert_selection(&self, window: xproto::Window, time: xproto::Timestamp) {
+    /// Ask for the drag's files, unless they were asked for already.
+    pub unsafe fn convert_selection(&mut self, window: xproto::Window, time: xproto::Timestamp) {
+        let property = self.properties[self.requests % PROPERTIES];
+        if !self.transfer.ask(window, time, property) {
+            return;
+        }
+        self.requests = self.requests.wrapping_add(1);
         let atoms = self.xconn.atoms();
         self.xconn
             .xcb_connection()
-            .convert_selection(
-                window,
-                atoms[XdndSelection],
-                atoms[TextUriList],
-                atoms[XdndSelection],
-                time,
-            )
+            .convert_selection(window, atoms[XdndSelection], atoms[TextUriList], property, time)
             .expect_then_ignore_error("Failed to send XdndSelection event")
     }
 
     pub unsafe fn read_data(
         &self,
         window: xproto::Window,
+        property: xproto::Atom,
     ) -> Result<Vec<c_uchar>, util::GetPropertyError> {
         let atoms = self.xconn.atoms();
-        self.xconn.get_property(window, atoms[XdndSelection], atoms[TextUriList])
+        self.xconn.get_property(window, property, atoms[TextUriList])
     }
 
     pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
@@ -170,5 +244,44 @@ impl Dnd {
         } else {
             Err(DndDataParseError::EmptyData)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use x11rb::{CURRENT_TIME, NONE};
+
+    use super::Transfer;
+
+    #[test]
+    fn files_are_asked_for_once_a_drag() {
+        let mut transfer = Transfer::default();
+        assert!(transfer.ask(1, 10, 100));
+        assert!(!transfer.ask(1, 11, 101));
+        assert!(transfer.is_waiting());
+        // It's the first request that's answered, once.
+        assert!(!transfer.take_answer(1, 11, 101));
+        assert!(transfer.take_answer(1, 10, 100));
+        assert!(!transfer.is_waiting());
+        assert!(!transfer.take_answer(1, 10, 100));
+    }
+
+    #[test]
+    fn an_answer_to_another_drag_is_not_this_ones() {
+        // The drag left before its files came: nothing is waiting for them.
+        assert!(!Transfer::default().take_answer(1, 10, 100));
+        // Or it went on to another window, or another drag began.
+        let mut transfer = Transfer::default();
+        transfer.ask(2, 20, 101);
+        assert!(!transfer.take_answer(1, 10, 100));
+        assert!(!transfer.take_answer(2, 10, 100));
+        // It's known by its property when it has no time, and by its time when it has no property.
+        assert!(!transfer.take_answer(2, CURRENT_TIME, 100));
+        assert!(!transfer.take_answer(2, 10, NONE));
+        assert!(!transfer.take_answer(2, CURRENT_TIME, NONE));
+        assert!(transfer.is_waiting());
+        assert!(transfer.take_answer(2, CURRENT_TIME, 101));
+        transfer.ask(2, 30, 102);
+        assert!(transfer.take_answer(2, 30, NONE));
     }
 }

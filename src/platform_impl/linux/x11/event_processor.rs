@@ -520,6 +520,16 @@ impl EventProcessor {
             let source_window = xev.data.get_long(0) as xproto::Window;
             let flags = xev.data.get_long(1);
             let version = flags >> 24;
+            // A drop still waiting for its files is given up, and nothing of an earlier drag is
+            // left to be taken for this one's.
+            if let Some(earlier) = self.dnd.source_window.filter(|_| self.dnd.transfer.dropped) {
+                unsafe {
+                    self.dnd
+                        .send_finished(window, earlier, DndState::Rejected)
+                        .expect("Failed to send `XdndFinished` message.");
+                }
+            }
+            self.dnd.reset();
             self.dnd.version = Some(version);
             let has_more_types = flags - (flags & (c_long::MAX - 1)) == 1;
             if !has_more_types {
@@ -604,6 +614,13 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
+            // Dropped before its files came: they're delivered when they do (`selection_notify`),
+            // and the source is told it's finished then.
+            if self.dnd.source_window.is_some() && self.dnd.transfer.is_waiting() {
+                self.dnd.transfer.dropped = true;
+                return;
+            }
+
             let (source_window, state) = if let Some(source_window) = self.dnd.source_window {
                 if let Some(Ok(ref path_list)) = self.dnd.result {
                     for path in path_list {
@@ -632,7 +649,7 @@ impl EventProcessor {
             return;
         }
 
-        if xev.message_type == atoms[XdndLeave] as c_ulong {
+        if xev.message_type == atoms[XdndLeave] as c_ulong && !self.dnd.transfer.dropped {
             self.dnd.reset();
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
             callback(&self.target, event);
@@ -652,24 +669,49 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
-        if xev.property != atoms[XdndSelection] as c_ulong {
+        let property = xev.property as xproto::Atom;
+        if xev.selection != atoms[XdndSelection] as c_ulong
+            || !self.dnd.transfer.take_answer(window, xev.time as xproto::Timestamp, property)
+        {
             return;
         }
 
-        // This is where we receive data from drag and drop
-        self.dnd.result = None;
-        if let Ok(mut data) = unsafe { self.dnd.read_data(window) } {
-            let parse_result = self.dnd.parse_data(&mut data);
-            if let Ok(ref path_list) = parse_result {
-                for path in path_list {
-                    let event = Event::WindowEvent {
-                        window_id,
-                        event: WindowEvent::HoveredFile(path.clone()),
-                    };
-                    callback(&self.target, event);
+        // This is where we receive data from drag and drop. With no property the source couldn't
+        // give it.
+        let dropped = self.dnd.transfer.dropped;
+        let data = if property != x11rb::NONE {
+            unsafe { self.dnd.read_data(window, property) }.ok()
+        } else {
+            None
+        };
+        self.dnd.result = data.map(|mut data| self.dnd.parse_data(&mut data));
+
+        if let Some(Ok(ref path_list)) = self.dnd.result {
+            for path in path_list {
+                let path = path.clone();
+                let event = if dropped {
+                    WindowEvent::DroppedFile(path)
+                } else {
+                    WindowEvent::HoveredFile(path)
+                };
+                callback(&self.target, Event::WindowEvent { window_id, event });
+            }
+        }
+
+        // The drop waited for this.
+        if dropped {
+            let state = match self.dnd.result {
+                Some(Ok(_)) => DndState::Accepted,
+                _ => DndState::Rejected,
+            };
+            if let Some(source_window) = self.dnd.source_window {
+                unsafe {
+                    self.dnd
+                        .send_finished(window, source_window, state)
+                        .expect("Failed to send `XdndFinished` message.");
                 }
             }
-            self.dnd.result = Some(parse_result);
+            self.dnd.reset();
         }
     }
 
