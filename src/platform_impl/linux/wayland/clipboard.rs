@@ -58,6 +58,7 @@ use sctk::reexports::protocols::wp::primary_selection::zv1::client::zwp_primary_
 };
 use sctk::reexports::protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 
+use crate::platform_impl::wayland::drag_source::{DragSourceOptions, DragSources};
 use crate::platform_impl::wayland::state::WinitState;
 use crate::window::WindowId;
 
@@ -3328,7 +3329,7 @@ fn validate_transfer_options(options: &TransferOptions) -> Result<(), ClipboardE
 /// `WouldBlock` means the requests are already queued in the backend output buffer and will be
 /// flushed later; it is not a failed claim or receive. Any other error is fatal for this call and
 /// the caller deliberately rolls back.
-fn flush_queued(result: Result<(), WaylandError>) -> io::Result<()> {
+pub(super) fn flush_queued(result: Result<(), WaylandError>) -> io::Result<()> {
     match result {
         Ok(()) => Ok(()),
         Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(()),
@@ -3486,7 +3487,7 @@ fn receive_primary_offer(raw: &dyn PrimaryOfferProxy, mime: String) -> io::Resul
     checked_receive(|| raw.is_alive(), |fd| raw.request_receive(mime, fd))
 }
 
-fn deadline_after(duration: Duration) -> io::Result<Instant> {
+pub(super) fn deadline_after(duration: Duration) -> io::Result<Instant> {
     Instant::now().checked_add(duration).ok_or_else(|| {
         io::Error::new(ErrorKind::InvalidInput, "the transfer deadline is out of range")
     })
@@ -3577,6 +3578,8 @@ pub struct ClipboardState {
     /// Shared with transfer slots so `try_take` can validate its frozen route. Slots hold a
     /// `Weak` reference, so this does not create a cycle.
     inner: Arc<Mutex<Inner>>,
+    /// Drags started from our windows, which share the seats' data devices.
+    pub(super) drags: DragSources,
 }
 
 /// Every live clipboard, so one can be found from the display handle a toolkit is given.
@@ -3598,6 +3601,7 @@ impl ClipboardState {
             display,
             workers: Workers::default(),
             inner: Arc::new(Mutex::new(Inner::default())),
+            drags: DragSources::default(),
         });
 
         let mut clipboards = CLIPBOARDS.lock().unwrap();
@@ -3630,6 +3634,7 @@ impl ClipboardState {
             .primary_manager
             .as_ref()
             .map(|manager| manager.get_selection_device(queue_handle, seat));
+        self.drags.add_seat(seat.id(), device.clone());
         let batch = {
             let mut inner = self.inner.lock().unwrap();
             inner.add_seat_entry(seat.id(), device, primary_device)
@@ -3643,6 +3648,7 @@ impl ClipboardState {
             inner.remove_seat(seat)
         };
         batch.complete();
+        self.drags.remove_seat(seat);
     }
 
     /// Registers a live window with the admission/cancellation checks.
@@ -3650,13 +3656,15 @@ impl ClipboardState {
         self.inner.lock().unwrap().add_window(window);
     }
 
-    /// Cancels reads bound to a closed window and releases any selection source it owned.
+    /// Cancels reads bound to a closed window, releases any selection source it owned and cancels
+    /// the drag that started in it, unless it has been dropped.
     pub fn remove_window(&self, window: WindowId) {
         let batch = {
             let mut inner = self.inner.lock().unwrap();
             inner.remove_window(window)
         };
         batch.complete();
+        self.drags.remove_window(window);
     }
 
     /// Records keyboard focus entry on a seat.
@@ -3720,8 +3728,17 @@ impl ClipboardState {
         });
     }
 
-    /// Sends our regular selection's text or exact PNG through the pipe the compositor gave us.
+    /// Asks the compositor to start a drag from the button press held in a window.
+    pub fn start_drag(&self, options: DragSourceOptions) -> io::Result<()> {
+        self.drags.start(&self.connection, &self.queue_handle, self.manager.as_ref(), options)
+    }
+
+    /// Sends our regular selection's text or exact PNG through the pipe the compositor gave us,
+    /// or passes the request to the drag that `source` belongs to.
     pub fn send(&self, source: &WlDataSource, mime_type: &str, pipe: WritePipe) {
+        let Some(pipe) = self.drags.send(source, mime_type, pipe) else {
+            return;
+        };
         let serving = {
             let inner = self.inner.lock().unwrap();
             inner.regular_serving(source)
@@ -3734,7 +3751,7 @@ impl ClipboardState {
         if !payload.serves(mime_type) {
             return;
         }
-        self.serve_source(serving, payload, source_bytes, pipe);
+        self.serve_source(serving, payload, source_bytes, WritePipe::from(pipe));
     }
 
     /// Sends our PRIMARY selection's text through the pipe the compositor gave us.
@@ -3785,8 +3802,12 @@ impl ClipboardState {
         }
     }
 
-    /// Forgets a regular source once another client takes the selection.
+    /// Forgets a regular source once another client takes the selection, or ends the drag that
+    /// `source` belongs to.
     pub fn source_cancelled(&self, source: &WlDataSource) {
+        if self.drags.cancelled(source) {
+            return;
+        }
         run_transition(&self.inner, |inner| ((), inner.regular_source_cancelled(source)));
     }
 
@@ -4366,6 +4387,7 @@ impl Drop for ClipboardState {
             batch
         };
         batch.complete();
+        self.drags.shutdown();
         self.workers.shutdown();
     }
 }
@@ -5249,7 +5271,7 @@ fn write_pipe(
     write_pipe_bytes(fd, text.as_bytes(), deadline, cancelled)
 }
 
-fn write_pipe_bytes(
+pub(super) fn write_pipe_bytes(
     fd: &OwnedFd,
     bytes: &[u8],
     deadline: Instant,

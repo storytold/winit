@@ -57,6 +57,10 @@ pub struct XConnection {
 
     pub latest_error: Mutex<Option<XError>>,
     pub cursor_cache: Mutex<HashMap<Option<CursorIcon>, ffi::Cursor>>,
+
+    /// The window that confines the cursor with `set_cursor_grab`. The server holds one pointer
+    /// grab for the whole connection, so any window can end it.
+    pub confining_window: Mutex<Option<xproto::Window>>,
 }
 
 unsafe impl Send for XConnection {}
@@ -137,6 +141,7 @@ impl XConnection {
             monitor_handles: Mutex::new(None),
             database: RwLock::new(database),
             cursor_cache: Default::default(),
+            confining_window: Mutex::new(None),
             randr_version: (randr_version.major_version, randr_version.minor_version),
             xsettings_screen,
         })

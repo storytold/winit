@@ -187,6 +187,7 @@ impl SeatHandler for WinitState {
                 }
                 gesture.destroy();
             }
+            self.clipboard.drags.pointer_removed(&seat.id());
         }
         let seat_state = match self.seats.get_mut(&seat.id()) {
             Some(seat_state) => seat_state,
