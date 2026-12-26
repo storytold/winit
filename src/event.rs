@@ -219,6 +219,13 @@ pub enum WindowEvent {
     },
 
     /// The keyboard modifiers have changed.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Wayland:** Also sent to a window without keyboard focus while the pointer is over it,
+    ///   if another window of the application has the focus or the compositor sends modifiers to
+    ///   the window under the pointer. The window is reset to no modifiers when the pointer
+    ///   leaves.
     ModifiersChanged(Modifiers),
 
     /// An event from an input method.

@@ -93,8 +93,12 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     state.events_sink.push_window_event(WindowEvent::Focused(true), window_id);
                 }
 
+                // The keyboard supplies this window's modifiers from now on. It may already have
+                // the pending ones, for its pointer input.
+                let has_modifiers = seat_state.pointer_modifiers.forget(window_id);
+
                 // HACK: this is just for GNOME not fixing their ordering issue of modifiers.
-                if std::mem::take(&mut seat_state.modifiers_pending) {
+                if std::mem::take(&mut seat_state.modifiers_pending) && !has_modifiers {
                     state.events_sink.push_window_event(
                         WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
                         window_id,
@@ -111,6 +115,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 if let Some(token) = keyboard_state.repeat_token.take() {
                     keyboard_state.loop_handle.remove(token);
                 }
+
+                // Leaving resets the modifiers, also for another window under the pointer. The
+                // compositor sends them again if it ties them to the pointer focus.
+                seat_state.pointer_modifiers.invalidate();
+                seat_state.reset_pointer_modifiers(&mut state.events_sink);
 
                 // NOTE: The check whether the window exists is essential as we might get a
                 // nil surface, regardless of what protocol says.
@@ -241,7 +250,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 }
             },
             WlKeyboardEvent::Modifiers {
-                mods_depressed, mods_latched, mods_locked, group, ..
+                serial,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
             } => {
                 let xkb_context = &mut keyboard_state.xkb_context;
                 let xkb_state = match xkb_context.state_mut() {
@@ -251,20 +264,22 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
 
                 xkb_state.update_modifiers(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 seat_state.modifiers = xkb_state.modifiers().into();
+                seat_state.pointer_modifiers.received(serial);
 
-                // HACK: part of the workaround from `WlKeyboardEvent::Enter`.
-                let window_id = match *data.window_id.lock().unwrap() {
-                    Some(window_id) => window_id,
-                    None => {
-                        seat_state.modifiers_pending = true;
-                        return;
-                    },
-                };
+                match data.focused_window() {
+                    Some(window_id) => state.events_sink.push_window_event(
+                        WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
+                        window_id,
+                    ),
+                    // HACK: part of the workaround from `WlKeyboardEvent::Enter`.
+                    None => seat_state.modifiers_pending = true,
+                }
 
-                state.events_sink.push_window_event(
-                    WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
-                    window_id,
-                );
+                // The window under the pointer needs them for its pointer input, such as
+                // Ctrl+wheel, before that input is delivered.
+                let windows = state.windows.get_mut();
+                let pointer = seat_state.pointer_focus().filter(|id| windows.contains_key(id));
+                seat_state.send_pointer_modifiers(pointer, None, &mut state.events_sink);
             },
             WlKeyboardEvent::RepeatInfo { rate, delay } => {
                 keyboard_state.repeat_info = if rate == 0 {
@@ -370,6 +385,11 @@ pub struct KeyboardData {
 impl KeyboardData {
     pub fn new(seat: WlSeat) -> Self {
         Self { window_id: Default::default(), seat }
+    }
+
+    /// The window with keyboard focus.
+    pub(crate) fn focused_window(&self) -> Option<WindowId> {
+        *self.window_id.lock().unwrap()
     }
 }
 

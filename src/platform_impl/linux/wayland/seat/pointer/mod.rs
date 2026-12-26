@@ -147,7 +147,7 @@ impl PointerHandler for WinitState {
                     );
                 },
                 // Regular events on the main surface.
-                PointerEventKind::Enter { .. } => {
+                PointerEventKind::Enter { serial } => {
                     self.events_sink
                         .push_window_event(WindowEvent::CursorEntered { device_id }, window_id);
 
@@ -160,6 +160,12 @@ impl PointerHandler for WinitState {
                         WindowEvent::CursorMoved { device_id, position },
                         window_id,
                     );
+
+                    seat_state.send_pointer_modifiers(
+                        Some(window_id),
+                        Some(serial),
+                        &mut self.events_sink,
+                    );
                 },
                 PointerEventKind::Leave { .. } => {
                     window.pointer_left(Arc::downgrade(themed_pointer));
@@ -169,6 +175,8 @@ impl PointerHandler for WinitState {
 
                     self.events_sink
                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
+
+                    seat_state.reset_pointer_modifiers(&mut self.events_sink);
                 },
                 PointerEventKind::Motion { .. } => {
                     self.events_sink.push_window_event(

@@ -107,3 +107,7 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On Wayland, `ModifiersChanged` is also sent to a window without keyboard focus while the pointer
+  is over it, so Ctrl+wheel and Ctrl+click there carry their modifiers. This needs a compositor
+  that sends modifiers to the window under the pointer, unless another window of the application
+  has the keyboard focus.
