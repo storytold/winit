@@ -56,6 +56,11 @@ changelog entry.
   while a button is held, as a drag out of the window needs.
 - On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
   support the pointer gestures protocol.
+- On Wayland, add `WindowExtWayland::set_client_inset` and `client_inset`: a window without
+  decorations that draws its own frame can keep a band around its surface for its shadow, and the
+  compositor snaps, tiles and maximizes it by its visible edge. The window has to be transparent.
+  A change of the band in effect can send `CursorMoved` and `Touch` events with `TouchPhase::Moved`
+  for a pointer or finger that stays still, as the content moves under it.
 
 ### Changed
 

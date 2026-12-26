@@ -27,6 +27,8 @@ impl TouchHandler for WinitState {
         id: i32,
         position: (f64, f64),
     ) {
+        self.follow_window_origins();
+
         let window_id = wayland::make_wid(&surface);
         let scale_factor = match self.windows.get_mut().get(&window_id) {
             Some(window) => window.lock().unwrap().scale_factor(),
@@ -68,6 +70,8 @@ impl TouchHandler for WinitState {
         _: u32,
         id: i32,
     ) {
+        self.follow_window_origins();
+
         let seat_state = match self.seats.get_mut(&touch.seat().id()) {
             Some(seat_state) => seat_state,
             None => {
@@ -111,6 +115,8 @@ impl TouchHandler for WinitState {
         id: i32,
         position: (f64, f64),
     ) {
+        self.follow_window_origins();
+
         let seat_state = match self.seats.get_mut(&touch.seat().id()) {
             Some(seat_state) => seat_state,
             None => {
@@ -148,6 +154,8 @@ impl TouchHandler for WinitState {
     }
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &WlTouch) {
+        self.follow_window_origins();
+
         let seat_state = match self.seats.get_mut(&touch.seat().id()) {
             Some(seat_state) => seat_state,
             None => {

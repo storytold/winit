@@ -234,6 +234,39 @@ impl Window {
         })
     }
 
+    /// A window over what a test made, without an event loop: `event_loop_awakener` wakes nothing.
+    #[cfg(test)]
+    pub(crate) fn over(
+        window: SctkWindow,
+        window_state: Arc<Mutex<WindowState>>,
+        state: &mut WinitState,
+        display: WlDisplay,
+        queue_handle: QueueHandle<WinitState>,
+        event_loop_awakener: calloop::ping::Ping,
+    ) -> Self {
+        let window_id = super::make_wid(window.wl_surface());
+        let window_requests = Arc::new(WindowRequests {
+            closed: AtomicBool::new(false),
+            redraw_requested: AtomicBool::new(false),
+        });
+        state.windows.get_mut().insert(window_id, window_state.clone());
+        state.window_requests.get_mut().insert(window_id, window_requests.clone());
+        Self {
+            window,
+            window_id,
+            window_state,
+            compositor: state.compositor_state.clone(),
+            display,
+            xdg_activation: None,
+            attention_requested: Arc::new(AtomicBool::new(false)),
+            queue_handle,
+            window_requests,
+            monitors: state.monitors.clone(),
+            event_loop_awakener,
+            window_events_sink: state.window_events_sink.clone(),
+        }
+    }
+
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
     }
@@ -420,12 +453,39 @@ impl Window {
 
     #[inline]
     pub fn set_decorations(&self, decorate: bool) {
-        self.window_state.lock().unwrap().set_decorate(decorate)
+        self.follow_window_origin(|state| state.set_decorate(decorate));
     }
 
     #[inline]
     pub fn is_decorated(&self) -> bool {
         self.window_state.lock().unwrap().is_decorated()
+    }
+
+    #[inline]
+    pub fn set_client_inset(&self, inset: u32) {
+        self.follow_window_origin(|state| state.set_client_inset(inset));
+    }
+
+    /// Applies `change`, which may turn the shadow band on, off or to another width. When it does,
+    /// asks for a redraw, whose commit applies the new window geometry, and wakes the event loop to
+    /// move the pointers and touch points on the window along: it owns them.
+    fn follow_window_origin(&self, change: impl FnOnce(&mut WindowState)) {
+        let mut state = self.window_state.lock().unwrap();
+        let previous = state.window_origin();
+        change(&mut state);
+        let moved = state.window_origin() != previous;
+        drop(state);
+
+        if moved {
+            self.request_redraw();
+            // A redraw asked for before doesn't wake the loop again.
+            self.event_loop_awakener.ping();
+        }
+    }
+
+    #[inline]
+    pub fn client_inset(&self) -> u32 {
+        self.window_state.lock().unwrap().client_inset()
     }
 
     #[inline]

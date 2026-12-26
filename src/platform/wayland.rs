@@ -418,6 +418,45 @@ pub struct ImeDeleteSurrounding {
 pub trait WindowExtWayland {
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+
+    /// Marks a band `inset` logical pixels wide around the window's surface as its shadow, for a
+    /// window without decorations that draws its own frame (client-side decorations). The window
+    /// has to be transparent ([`WindowAttributes::with_transparent`]) for what is behind it to show
+    /// through the band.
+    ///
+    /// The compositor is told the window's edge lies inside the band (`xdg_surface` window
+    /// geometry), so it snaps, tiles, maximizes and places the window by its visible edge, and
+    /// the sizes it asks for get the band added back: [`Window::inner_size`] keeps including the
+    /// band, where the application paints its shadow. The minimum and maximum sizes the
+    /// compositor is given, and the bounds it suggests, are the window's without the band. Read
+    /// [`Self::client_inset`] for the band in effect; it is 0 while the window is maximized,
+    /// fullscreen or tiled (on any edge, as in a half or a quarter of the screen), or shows
+    /// decorations, winit's own or the compositor's, and then nothing should be painted there.
+    /// Pointer input over the band still goes to the window, so it can start an interactive resize
+    /// there.
+    ///
+    /// When the band in effect changes, here or for one of the reasons above, the window's visible
+    /// edge moves inside its surface, and what the window shows moves under a pointer or finger
+    /// that stays still. The window then gets a [`CursorMoved`] for a pointer on it and a
+    /// [`Touch`] with [`TouchPhase::Moved`] for each finger on it, with the new positions.
+    ///
+    /// The default is 0. X11 ignores it.
+    ///
+    /// [`Window::inner_size`]: crate::window::Window::inner_size
+    /// [`WindowAttributes::with_transparent`]: crate::window::WindowAttributes::with_transparent
+    /// [`CursorMoved`]: crate::event::WindowEvent::CursorMoved
+    /// [`Touch`]: crate::event::WindowEvent::Touch
+    /// [`TouchPhase::Moved`]: crate::event::TouchPhase::Moved
+    fn set_client_inset(&self, inset: u32) {
+        let _ = inset;
+    }
+
+    /// The shadow band in effect, in logical pixels: what [`Self::set_client_inset`] asked for
+    /// while the window floats without decorations, otherwise 0. Always 0 on X11.
+    fn client_inset(&self) -> u32 {
+        0
+    }
+
     /// Tells the input method the text around the cursor of the focused text field, so it can
     /// base suggestions and corrections on it (text-input-v3 surrounding text).
     ///
@@ -559,6 +598,26 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => None,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
+        }
+    }
+
+    fn set_client_inset(&self, inset: u32) {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => {
+                let _ = inset;
+            },
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.set_client_inset(inset),
+        }
+    }
+
+    fn client_inset(&self) -> u32 {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => 0,
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.client_inset(),
         }
     }
 }
