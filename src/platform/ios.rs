@@ -12,6 +12,13 @@
 //! [#1705]: https://github.com/rust-windowing/winit/issues/1705
 //! [`ApplicationHandler::resumed`]: crate::application::ApplicationHandler::resumed
 //!
+//! ## Scenes
+//!
+//! Apps built with the iOS 27 SDK must adopt the scene life cycle: declare a
+//! `UIApplicationSceneManifest` with a `UIWindowScene` in `Info.plist`. Only windows in a scene are
+//! shown in such an app. A window created in [`ApplicationHandler::resumed`] is put in the connected
+//! scene; no scene delegate is needed.
+//!
 //! ## Building app
 //!
 //! To build ios app you will need rustc built for this targets:

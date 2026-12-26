@@ -82,9 +82,9 @@ impl WinitUIWindow {
     ) -> Retained<Self> {
         let this: Retained<Self> = unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
 
-        this.setRootViewController(Some(view_controller));
-
         // Windows in apps that adopt the scene life cycle are only shown once attached to a scene.
+        // The scene comes before the root view controller, which otherwise misses the scene's
+        // orientation: a landscape app then gets a portrait safe area.
         if app_state::os_capabilities().scenes && unsafe { this.windowScene() }.is_none() {
             let scenes = unsafe { UIApplication::sharedApplication(mtm).connectedScenes() };
             let scene = scenes.iter().find(|scene| scene.isKindOfClass(UIWindowScene::class()));
@@ -92,6 +92,8 @@ impl WinitUIWindow {
             let scene = scene.map(|scene| unsafe { &*(scene as *const _ as *const UIWindowScene) });
             unsafe { this.setWindowScene(scene) };
         }
+
+        this.setRootViewController(Some(view_controller));
 
         match window_attributes.fullscreen.clone().map(Into::into) {
             Some(Fullscreen::Exclusive(ref video_mode)) => {
