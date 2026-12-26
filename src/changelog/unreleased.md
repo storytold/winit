@@ -56,6 +56,7 @@ changelog entry.
   while a button is held, as a drag out of the window needs.
 - On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
   support the pointer gestures protocol.
+- On iOS, support the UIScene lifecycle (required by iOS 27)
 
 ### Changed
 
