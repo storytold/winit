@@ -107,3 +107,7 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On macOS, a fullscreen change asked for while the window enters fullscreen is made when the
+  transition ends instead of being dropped. AppKit ignores a `toggleFullScreen:` sent from
+  `windowDidEnterFullScreen:`, so a window told to leave fullscreen right after entering it stayed
+  fullscreen. The change is now made on the run loop's next turn.
