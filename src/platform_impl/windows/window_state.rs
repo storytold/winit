@@ -1,4 +1,5 @@
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
+use crate::event::Touch;
 use crate::icon::Icon;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::platform::ime_caret::SystemCaret;
@@ -59,6 +60,9 @@ pub(crate) struct WindowState {
     pub dragging: bool,
 
     pub skip_taskbar: bool,
+
+    /// The last move of a pen that hovers over the window, until it touches down or leaves.
+    pub hovering_pen: Option<Touch>,
 }
 
 #[derive(Clone)]
@@ -182,6 +186,8 @@ impl WindowState {
             dragging: false,
 
             skip_taskbar: false,
+
+            hovering_pen: None,
         }
     }
 

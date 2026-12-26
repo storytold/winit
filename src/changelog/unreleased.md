@@ -95,6 +95,8 @@ changelog entry.
   it leaves fullscreen. When the window is created with borderless fullscreen on the current
   monitor while it is on no monitor, a later failed fullscreen enter is no longer retried as the
   initial fullscreen.
+- On Windows, a pen that hovers over a window and leaves it, or goes out of range, sends a `Touch`
+  with `TouchPhase::Cancelled`, so the window no longer keeps a pointer where the pen was.
 - On Windows, keys held when a menu opens (the window menu that Alt+Space opens, a menu bar or a
   popup menu) get a synthetic release and the modifiers are cleared, as when the window loses
   focus. The menu takes their key-ups, so Alt and Space stayed pressed after it closed. A key
