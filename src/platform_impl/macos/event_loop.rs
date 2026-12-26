@@ -21,10 +21,11 @@ use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow};
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
 
 use super::app::override_send_event;
-use super::app_state::{ApplicationDelegate, HandlePendingUserEvents};
+use super::app_state::{ApplicationDelegate, DocumentDelivery, HandlePendingUserEvents};
 use super::event::dummy_event;
 use super::monitor::{self, MonitorHandle};
 use super::observer::setup_control_flow_observers;
+use super::open_document::native::OpenDocumentHandler;
 use crate::error::EventLoopError;
 use crate::event::Event;
 use crate::event_loop::{
@@ -198,14 +199,17 @@ pub struct EventLoop<T: 'static> {
 
     window_target: RootWindowTarget,
     panic_info: Rc<PanicInfo>,
+    // The delegate is retained by windows. Owning the callback here lets it capture a window
+    // without forming a cycle and releases it when the event loop is dropped.
+    _document_delivery: Option<Rc<DocumentDelivery>>,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PlatformSpecificEventLoopAttributes {
     pub(crate) activation_policy: Option<ActivationPolicy>,
     pub(crate) default_menu: bool,
     pub(crate) activate_ignoring_other_apps: bool,
     pub(crate) close_requested_on_terminate: bool,
+    pub(crate) open_document_handler: Option<Box<OpenDocumentHandler>>,
 }
 
 impl Default for PlatformSpecificEventLoopAttributes {
@@ -215,13 +219,14 @@ impl Default for PlatformSpecificEventLoopAttributes {
             default_menu: true,
             activate_ignoring_other_apps: true,
             close_requested_on_terminate: false,
+            open_document_handler: None,
         }
     }
 }
 
 impl<T> EventLoop<T> {
     pub(crate) fn new(
-        attributes: &PlatformSpecificEventLoopAttributes,
+        attributes: &mut PlatformSpecificEventLoopAttributes,
     ) -> Result<Self, EventLoopError> {
         let mtm = MainThreadMarker::new()
             .expect("on macOS, `EventLoop` must be created on the main thread!");
@@ -235,12 +240,18 @@ impl<T> EventLoop<T> {
             Some(ActivationPolicy::Accessory) => Some(NSApplicationActivationPolicy::Accessory),
             Some(ActivationPolicy::Prohibited) => Some(NSApplicationActivationPolicy::Prohibited),
         };
+        let panic_info: Rc<PanicInfo> = Default::default();
+        let document_delivery = attributes
+            .open_document_handler
+            .take()
+            .map(|handler| Rc::new(DocumentDelivery { handler, panic_info: panic_info.clone() }));
         let delegate = ApplicationDelegate::new(
             mtm,
             activation_policy,
             attributes.default_menu,
             attributes.activate_ignoring_other_apps,
             attributes.close_requested_on_terminate,
+            document_delivery.as_ref(),
         );
 
         autoreleasepool(|_| {
@@ -250,7 +261,6 @@ impl<T> EventLoop<T> {
         // Override `sendEvent:` on the application to forward to our application state.
         override_send_event(&app);
 
-        let panic_info: Rc<PanicInfo> = Default::default();
         setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
 
         let (sender, receiver) = mpsc::channel();
@@ -264,6 +274,7 @@ impl<T> EventLoop<T> {
                 _marker: PhantomData,
             },
             panic_info,
+            _document_delivery: document_delivery,
         })
     }
 
