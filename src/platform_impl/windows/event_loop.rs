@@ -482,8 +482,7 @@ impl ActiveEventLoop {
     }
 
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        let monitor = monitor::primary_monitor();
-        Some(monitor)
+        monitor::primary_monitor().if_connected()
     }
 
     #[cfg(feature = "rwh_05")]

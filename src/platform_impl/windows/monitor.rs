@@ -127,8 +127,7 @@ impl Window {
     }
 
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        let monitor = primary_monitor();
-        Some(monitor)
+        primary_monitor().if_connected()
     }
 }
 
@@ -145,20 +144,34 @@ pub(crate) fn get_monitor_info(hmonitor: HMONITOR) -> Result<MONITORINFOEXW, io:
     }
 }
 
+/// The area a fullscreen window covers: that of `monitor`, or of the monitor nearest to the window
+/// when `monitor` went away. `None` when neither can be read.
+pub(crate) fn fullscreen_rect(monitor: &MonitorHandle, hwnd: HWND) -> Option<RECT> {
+    get_monitor_info(monitor.0)
+        .or_else(|_| get_monitor_info(current_monitor(hwnd).0))
+        .ok()
+        .map(|info| info.monitorInfo.rcMonitor)
+}
+
 impl MonitorHandle {
     pub(crate) fn new(hmonitor: HMONITOR) -> Self {
         MonitorHandle(hmonitor)
     }
 
+    /// `None` when the monitor went away, so callers don't get a monitor without a size.
+    pub(crate) fn if_connected(self) -> Option<Self> {
+        get_monitor_info(self.0).is_ok().then_some(self)
+    }
+
     #[inline]
     pub fn name(&self) -> Option<String> {
-        let monitor_info = get_monitor_info(self.0).unwrap();
+        let monitor_info = get_monitor_info(self.0).ok()?;
         Some(decode_wide(&monitor_info.szDevice).to_string_lossy().to_string())
     }
 
     #[inline]
     pub fn native_identifier(&self) -> String {
-        self.name().unwrap()
+        self.name().unwrap_or_default()
     }
 
     #[inline]
@@ -168,7 +181,10 @@ impl MonitorHandle {
 
     #[inline]
     pub fn size(&self) -> PhysicalSize<u32> {
-        let rc_monitor = get_monitor_info(self.0).unwrap().monitorInfo.rcMonitor;
+        let Ok(monitor_info) = get_monitor_info(self.0) else {
+            return PhysicalSize::new(0, 0);
+        };
+        let rc_monitor = monitor_info.monitorInfo.rcMonitor;
         PhysicalSize {
             width: (rc_monitor.right - rc_monitor.left) as u32,
             height: (rc_monitor.bottom - rc_monitor.top) as u32,
@@ -252,5 +268,62 @@ impl MonitorHandle {
         }
 
         modes.into_iter().map(mod_map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A handle Windows has no monitor for, as after a display went away.
+    fn gone() -> MonitorHandle {
+        let monitor = MonitorHandle::new(0x7fff_fff1 as _);
+        assert!(get_monitor_info(monitor.0).is_err());
+        monitor
+    }
+
+    #[test]
+    fn a_gone_monitor_reports_nothing() {
+        assert_eq!(gone().name(), None);
+        assert_eq!(gone().native_identifier(), "");
+        assert_eq!(gone().size(), PhysicalSize::new(0, 0));
+        assert_eq!(gone().refresh_rate_millihertz(), None);
+        assert_eq!(gone().video_modes().count(), 0);
+    }
+
+    #[test]
+    fn only_a_connected_monitor_is_handed_out() {
+        assert_eq!(gone().if_connected(), None);
+        assert_eq!(primary_monitor().if_connected(), Some(primary_monitor()));
+    }
+
+    #[test]
+    fn exclusive_fullscreen_on_a_gone_monitor_is_not_recorded() {
+        use crate::platform::windows::EventLoopBuilderExtWindows;
+        use crate::window::Fullscreen;
+
+        let event_loop = crate::event_loop::EventLoop::builder().with_any_thread(true).build();
+        let event_loop = event_loop.unwrap();
+        #[allow(deprecated)]
+        let window = event_loop
+            .create_window(crate::window::Window::default_attributes().with_visible(false))
+            .unwrap();
+        let video_mode = RootVideoModeHandle {
+            video_mode: VideoModeHandle {
+                size: (640, 480),
+                bit_depth: 32,
+                refresh_rate_millihertz: 60_000,
+                monitor: gone(),
+                native_video_mode: Box::new(unsafe { mem::zeroed() }),
+            },
+        };
+        window.set_fullscreen(Some(Fullscreen::Exclusive(video_mode)));
+        assert_eq!(window.fullscreen(), None);
+    }
+
+    #[test]
+    fn fullscreen_on_a_gone_monitor_covers_another_one() {
+        let nearest = fullscreen_rect(&gone(), 0).unwrap();
+        assert!(nearest.left < nearest.right && nearest.top < nearest.bottom);
     }
 }
