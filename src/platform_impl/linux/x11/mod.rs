@@ -817,6 +817,13 @@ impl Drop for Window {
         let window = self.deref();
         let xconn = &window.xconn;
 
+        // The server ends the grab with the window, and may give its id to a later one.
+        let mut confining_window = xconn.confining_window.lock().unwrap();
+        if *confining_window == Some(window.id().0 as xproto::Window) {
+            *confining_window = None;
+        }
+        drop(confining_window);
+
         if let Ok(c) = xconn.xcb_connection().destroy_window(window.id().0 as xproto::Window) {
             c.ignore_error();
         }

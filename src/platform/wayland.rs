@@ -25,9 +25,10 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Weak};
 use std::{fmt, io};
 
+use crate::error::NotSupportedError;
 use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
-use crate::window::{Window, WindowAttributes, WindowId};
+use crate::window::{ActivationToken, Window, WindowAttributes, WindowId};
 
 pub use crate::window::Theme;
 
@@ -37,6 +38,10 @@ pub use crate::platform_impl::wayland::clipboard::{
     ClipboardContent, ClipboardError, ImageClaimReservation, InputOriginToken, PngBytes,
     PngBytesWriter, RegularTransferHandle, SelectionClaim, TransferHandle, TransferOptions,
     TransferWaker, IMAGE_PNG_MIME, MAX_TOTAL_DEADLINE, MAX_TRANSFER_BYTES,
+};
+#[cfg(wayland_platform)]
+pub use crate::platform_impl::wayland::drag_source::{
+    DragDataRequest, DragSourceEnd, DragSourceEvent, DragSourceHandler, DragSourceOptions,
 };
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
@@ -84,13 +89,15 @@ impl ActiveEventLoopExtWayland for ActiveEventLoop {
 /// are rejected with `InvalidInput`, and converted text is capped after lossy UTF-8/CRLF
 /// normalization. A clipboard outliving its event loop reports errors.
 ///
+/// Drags out of a window ([`Self::start_drag`]) use the same data device.
+///
 /// Selection ownership calls (`store_text`, `store_primary_text`, `claim_text`,
-/// `claim_primary_text`, `claim_reserved_image_png`) and `invalidate_image_reservations` follow
-/// the event loop's discipline: invoke them on the thread that runs that Wayland event loop, from
-/// its input/output processing, because they enqueue protocol requests or flush the connection.
-/// `input_origin` and `reserve_image_claim` are synchronous state transitions used at that same
-/// input/output boundary. This is a caller contract; the type does not inspect which thread is
-/// currently calling it.
+/// `claim_primary_text`, `claim_reserved_image_png`), `start_drag` and
+/// `invalidate_image_reservations` follow the event loop's discipline: invoke them on the thread
+/// that runs that Wayland event loop, from its input/output processing, because they enqueue
+/// protocol requests or flush the connection. `input_origin` and `reserve_image_claim` are
+/// synchronous state transitions used at that same input/output boundary. This is a caller
+/// contract; the type does not inspect which thread is currently calling it.
 #[cfg(wayland_platform)]
 #[derive(Clone)]
 pub struct Clipboard {
@@ -277,6 +284,39 @@ impl Clipboard {
         self.state()?.claim_primary_text(text, claim)
     }
 
+    /// Starts a drag that carries data out of `options.target_window`, from the pointer button
+    /// held there.
+    ///
+    /// The compositor takes the pointer over. The window hears [`WindowEvent::CursorLeft`] and
+    /// never hears the button's release, so the application has to end its own gesture. The user
+    /// drops or cancels the drag, and only copying is offered.
+    ///
+    /// The press may be of any age, and other input since then does not matter. A press starts
+    /// one drag. A touch does not start one.
+    ///
+    /// Each request for data goes to `options.handler` as a [`DragDataRequest`], which may be
+    /// answered later and from any thread, so a format need not exist before it is asked for.
+    /// While eight requests of the drag wait or are being sent, winit answers a further one with
+    /// no data.
+    ///
+    /// The handler hears [`DragSourceEvent::Ended`] once: after the drop has been taken, or when
+    /// the drag is cancelled, its window closes or its seat or pointer goes away before the drop,
+    /// or the event loop ends.
+    ///
+    /// Returns `InvalidInput` when no button pressed in the window is held, when that press has
+    /// already started a drag or when a MIME type isn't valid, `Unsupported` when the compositor
+    /// has no `wl_data_device_manager` of version 3 or later, and `NotConnected` when the event
+    /// loop has ended. The handler is not called then. Some compositors ignore a drag they don't
+    /// accept; the handler hears [`DragSourceEnd::Cancelled`] once the button is released.
+    ///
+    /// Call it on the event-loop thread, where it creates a protocol source and flushes the
+    /// connection.
+    ///
+    /// [`WindowEvent::CursorLeft`]: crate::event::WindowEvent::CursorLeft
+    pub fn start_drag(&self, options: DragSourceOptions) -> io::Result<()> {
+        self.state()?.start_drag(options)
+    }
+
     fn state(&self) -> io::Result<Arc<crate::platform_impl::wayland::ClipboardState>> {
         self.state
             .upgrade()
@@ -448,9 +488,36 @@ pub trait WindowExtWayland {
     ///
     /// [`Ime::Commit`]: crate::event::Ime::Commit
     fn take_ime_delete_surrounding(&self) -> Option<ImeDeleteSurrounding>;
+
+    /// Activates this existing window with an activation token obtained elsewhere, e.g. the
+    /// launcher's startup-notification token (`XDG_ACTIVATION_TOKEN`), and consumes the token.
+    ///
+    /// Unlike [`WindowAttributesExtStartupNotify::with_activation_token`], which activates the
+    /// new surface before its first commit, this lets the application decide which window
+    /// receives the token after the window has been created, e.g. only once it could be
+    /// rendered to. Tokens are single-use: pass the launcher's token to one window, once.
+    ///
+    /// Sends `xdg_activation_v1.activate` with the window's surface on the event loop's own
+    /// connection and activation global. The compositor decides whether to follow it, and may
+    /// ignore unknown, expired or unwanted tokens without any error. Winit does not log the token.
+    ///
+    /// Returns [`NotSupportedError`] on X11, or when the compositor does not offer
+    /// `xdg_activation_v1`; the token is dropped unused then.
+    ///
+    /// [`WindowAttributesExtStartupNotify::with_activation_token`]: crate::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token
+    fn activate_with_token(&self, token: ActivationToken) -> Result<(), NotSupportedError>;
 }
 
 impl WindowExtWayland for Window {
+    fn activate_with_token(&self, token: ActivationToken) -> Result<(), NotSupportedError> {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => Err(NotSupportedError::new()),
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.activate_with_token(token),
+        }
+    }
+
     fn set_ime_surrounding_text_with_change_cause(
         &self,
         text: &str,
