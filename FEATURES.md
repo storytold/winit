@@ -146,10 +146,13 @@ If your PR makes notable changes to Winit's features, please update this section
 * Window urgency
 * X11 Window Class
 * X11 Override Redirect Flag
+* `WindowAttributesExtX11::with_skip_taskbar` keeps a window off the taskbar.
 * GTK Theme Variant
 * Base window size
 * Setting the X11 parent window
 * `WindowExtWayland::exported_handle` gives the window's xdg-foreign export handle, so another process can make its window a child of this one.
+* `WindowExtX11::release_pointer_grab` lets another connection grab the pointer from a held button.
+* `platform::wayland::Clipboard::start_drag` starts a drag out of a window on Wayland.
 
 ### iOS
 * Get the `UIScreen` object pointer
