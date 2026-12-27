@@ -1180,16 +1180,12 @@ impl EventProcessor {
         let device_id = mkdid(event.deviceid as xinput::DeviceId);
         let window = event.event as xproto::Window;
         let window_id = mkwid(window);
-        let new_cursor_pos = (event.event_x, event.event_y);
-
+        let position = PhysicalPosition::new(event.event_x, event.event_y);
         let cursor_moved = self.with_window(window, |window| {
-            let mut shared_state_lock = window.shared_state_lock();
-            util::maybe_change(&mut shared_state_lock.cursor_pos, new_cursor_pos)
+            window.shared_state_lock().update_cursor_position(device_id, position)
         });
 
         if cursor_moved == Some(true) {
-            let position = PhysicalPosition::new(event.event_x, event.event_y);
-
             let event = Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CursorMoved { device_id, position },
@@ -1279,6 +1275,12 @@ impl EventProcessor {
         if self.window_exists(window) {
             let position = PhysicalPosition::new(event.event_x, event.event_y);
 
+            // The position reported here is the one the next motion is compared with, so a motion
+            // back to where the cursor last moved before it left is still reported.
+            self.with_window(window, |window| {
+                window.shared_state_lock().update_cursor_position(device_id, position);
+            });
+
             let event =
                 Event::WindowEvent { window_id, event: WindowEvent::CursorEntered { device_id } };
             callback(&self.target, event);
@@ -1339,8 +1341,19 @@ impl EventProcessor {
         let window_id = mkwid(window);
         let position = PhysicalPosition::new(xev.event_x, xev.event_y);
 
+        // Focus events identify a keyboard. Record and report its paired pointer.
+        let pointer_id = self
+            .devices
+            .borrow()
+            .get(&DeviceId(xev.deviceid as xinput::DeviceId))
+            .map(|device| device.attachment as xinput::DeviceId)
+            .unwrap_or(util::VIRTUAL_CORE_POINTER);
+        let device_id = mkdid(pointer_id);
+
         if let Some(window) = self.with_window(window, Arc::clone) {
-            window.shared_state_lock().has_focus = true;
+            let mut shared_state_lock = window.shared_state_lock();
+            shared_state_lock.has_focus = true;
+            shared_state_lock.update_cursor_position(device_id, position);
         }
 
         let event = Event::WindowEvent { window_id, event: WindowEvent::Focused(true) };
@@ -1357,18 +1370,9 @@ impl EventProcessor {
 
         self.update_mods_from_query(window_id, &mut callback);
 
-        // The deviceid for this event is for a keyboard instead of a pointer,
-        // so we have to do a little extra work.
-        let pointer_id = self
-            .devices
-            .borrow()
-            .get(&DeviceId(xev.deviceid as xinput::DeviceId))
-            .map(|device| device.attachment)
-            .unwrap_or(2);
-
         let event = Event::WindowEvent {
             window_id,
-            event: WindowEvent::CursorMoved { device_id: mkdid(pointer_id as _), position },
+            event: WindowEvent::CursorMoved { device_id, position },
         };
         callback(&self.target, event);
     }
@@ -1447,12 +1451,14 @@ impl EventProcessor {
             // Mouse cursor position changes when touch events are received.
             // Only the first concurrently active touch ID moves the mouse cursor.
             if is_first_touch(&mut self.first_touch, &mut self.num_touch, id, phase) {
+                let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+                self.with_window(window, |window| {
+                    window.shared_state_lock().update_cursor_position(device_id, location);
+                });
+
                 let event = Event::WindowEvent {
                     window_id,
-                    event: WindowEvent::CursorMoved {
-                        device_id: mkdid(util::VIRTUAL_CORE_POINTER),
-                        position: location.cast(),
-                    },
+                    event: WindowEvent::CursorMoved { device_id, position: location },
                 };
                 callback(&self.target, event);
             }

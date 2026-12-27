@@ -65,3 +65,43 @@ fn wayland_pixel_wheels_report_moved() {
         "axis events don't take their phase from the scroll source"
     );
 }
+
+#[test]
+fn x11_a_motion_back_to_where_the_cursor_left_is_reported() {
+    // Enter, focus and first touch report a position without a motion. If they leave the
+    // comparison at the last motion, a jump back there is lost. Compare the pointer too:
+    // another master pointer can enter at the very point the first one moves back to.
+    // Upstream: rust-windowing/winit#4850 covers the same three event paths on master.
+    let x11 = source("linux/x11/event_processor.rs");
+    let window = source("linux/x11/window.rs");
+    let motion = section(&x11, "fn xinput2_mouse_motion", "fn xinput2_mouse_enter");
+    assert!(
+        motion.contains("update_cursor_position(device_id, position)")
+            && motion.contains("if cursor_moved == Some(true)")
+            && window.contains("util::maybe_change(&mut self.cursor_pos, (device_id, position))"),
+        "motions must be compared with the last reported pointer and position"
+    );
+    let enter = section(&x11, "fn xinput2_mouse_enter", "fn xinput2_mouse_left");
+    assert!(
+        enter.contains("let position = PhysicalPosition::new(event.event_x, event.event_y)")
+            && enter.contains("update_cursor_position(device_id, position)"),
+        "entering doesn't set the position motions are compared with"
+    );
+    let focused = section(&x11, "fn xinput2_focused", "fn xinput2_unfocused");
+    assert!(
+        focused.contains("let position = PhysicalPosition::new(xev.event_x, xev.event_y)")
+            && focused.contains("update_cursor_position(device_id, position)"),
+        "taking the focus doesn't set the position motions are compared with"
+    );
+    let touch = section(&x11, "fn xinput2_touch", "fn xinput2_raw_button_input");
+    assert!(
+        touch.contains("let location = PhysicalPosition::new(xev.event_x, xev.event_y)")
+            && touch.contains("update_cursor_position(device_id, location)"),
+        "the first touch doesn't set the position motions are compared with"
+    );
+    assert_eq!(
+        x11.matches("WindowEvent::CursorMoved").count(),
+        4,
+        "a `CursorMoved` reported anywhere else must set `cursor_pos` too"
+    );
+}
