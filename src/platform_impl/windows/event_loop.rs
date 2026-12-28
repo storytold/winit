@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
-    POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_FLAGS, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
 };
 use windows_sys::Win32::UI::Input::Touch::{
     CloseTouchInputHandle, GetTouchInputInfo, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_UP,
@@ -47,21 +47,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
-    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
-    PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
-    SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
-    WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE,
+    POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL,
+    SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WHEEL_DELTA, WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCLBUTTONDOWN, WM_NCPOINTERUPDATE, WM_PAINT, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP,
+    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
@@ -1030,6 +1030,57 @@ fn normalize_pointer_pressure(pressure: u32) -> Option<Force> {
     match pressure {
         1..=1024 => Some(Force::Normalized(pressure as f64 / 1024.0)),
         _ => None,
+    }
+}
+
+/// Send one frame of a `WM_POINTER*` message as a touch, and remember a pen that hovers.
+fn send_pointer_touch(
+    window: HWND,
+    userdata: &WindowData,
+    pointer_type: POINTER_INPUT_TYPE,
+    pointer_flags: POINTER_FLAGS,
+    pointer_id: u32,
+    location: PhysicalPosition<f64>,
+    force: Option<Force>,
+) {
+    let phase = if util::has_flag(pointer_flags, POINTER_FLAG_DOWN) {
+        TouchPhase::Started
+    } else if util::has_flag(pointer_flags, POINTER_FLAG_UP) {
+        TouchPhase::Ended
+    } else if util::has_flag(pointer_flags, POINTER_FLAG_UPDATE) {
+        TouchPhase::Moved
+    } else {
+        return;
+    };
+    let touch = Touch { device_id: DEVICE_ID, phase, location, force, id: pointer_id as u64 };
+
+    if pointer_type == PT_PEN {
+        let hovers =
+            phase == TouchPhase::Moved && !util::has_flag(pointer_flags, POINTER_FLAG_INCONTACT);
+        userdata.window_state_lock().hovering_pen = hovers.then_some(touch);
+    }
+
+    userdata.send_event(Event::WindowEvent {
+        window_id: RootWindowId(WindowId(window)),
+        event: WindowEvent::Touch(touch),
+    });
+}
+
+/// Cancel the touch that the pen `pointer_id` moved while it hovered over the window. A pen in
+/// contact has none: its touch ends when it is lifted.
+fn cancel_pen_hover(window: HWND, userdata: &WindowData, pointer_id: u32) {
+    let hovered = {
+        let mut w = userdata.window_state_lock();
+        match w.hovering_pen {
+            Some(touch) if touch.id == pointer_id as u64 => w.hovering_pen.take(),
+            _ => None,
+        }
+    };
+    if let Some(touch) = hovered {
+        userdata.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(window)),
+            event: WindowEvent::Touch(Touch { phase: TouchPhase::Cancelled, force: None, ..touch }),
+        });
     }
 }
 
@@ -2133,30 +2184,27 @@ unsafe fn public_window_callback_inner(
                     let x = location.x as f64 + x.fract();
                     let y = location.y as f64 + y.fract();
                     let location = PhysicalPosition::new(x, y);
-                    userdata.send_event(Event::WindowEvent {
-                        window_id: RootWindowId(WindowId(window)),
-                        event: WindowEvent::Touch(Touch {
-                            phase: if util::has_flag(pointer_info.pointerFlags, POINTER_FLAG_DOWN) {
-                                TouchPhase::Started
-                            } else if util::has_flag(pointer_info.pointerFlags, POINTER_FLAG_UP) {
-                                TouchPhase::Ended
-                            } else if util::has_flag(pointer_info.pointerFlags, POINTER_FLAG_UPDATE)
-                            {
-                                TouchPhase::Moved
-                            } else {
-                                continue;
-                            },
-                            location,
-                            force,
-                            id: pointer_info.pointerId as u64,
-                            device_id: DEVICE_ID,
-                        }),
-                    });
+                    send_pointer_touch(
+                        window,
+                        userdata,
+                        pointer_info.pointerType,
+                        pointer_info.pointerFlags,
+                        pointer_info.pointerId,
+                        location,
+                        force,
+                    );
                 }
 
                 unsafe { SkipPointerFrameMessages(pointer_id) };
             }
             result = ProcResult::Value(0);
+        },
+
+        // The pen went out of range or over another window (`WM_POINTERLEAVE`), or onto this
+        // window's frame (`WM_NCPOINTERUPDATE`). Windows sends no mouse messages for it.
+        WM_POINTERLEAVE | WM_NCPOINTERUPDATE => {
+            cancel_pen_hover(window, userdata, super::loword(wparam as u32) as u32);
+            result = ProcResult::DefWindowProc(wparam);
         },
 
         WM_NCACTIVATE => {
@@ -2782,6 +2830,179 @@ fn get_pointer_move_kind(
         PointerMoveKind::Leave
     } else {
         PointerMoveKind::None
+    }
+}
+
+#[cfg(test)]
+mod pen_hover_tests {
+    use std::cell::{Cell, RefCell};
+    use std::ptr;
+    use std::rc::Rc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use windows_sys::Win32::Foundation::{HWND, WPARAM};
+    use windows_sys::Win32::UI::Input::Pointer::{
+        POINTER_FLAGS, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+        POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH,
+        WM_NCPOINTERUPDATE, WM_POINTERLEAVE,
+    };
+
+    use super::{public_window_callback_inner, send_pointer_touch, EventLoopRunner, WindowData};
+    use crate::dpi::PhysicalPosition;
+    use crate::event::{Event, Touch, TouchPhase, WindowEvent};
+    use crate::platform_impl::platform::keyboard::KeyEventBuilder;
+    use crate::platform_impl::platform::window_state::WindowState;
+    use crate::platform_impl::platform::{util, DEVICE_ID};
+    use crate::window::{Theme, WindowAttributes};
+
+    const PEN: u32 = 7;
+    const HOVER: POINTER_FLAGS = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE;
+    const DOWN: POINTER_FLAGS = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    const DRAG: POINTER_FLAGS = HOVER | POINTER_FLAG_INCONTACT;
+    const UP: POINTER_FLAGS = POINTER_FLAG_UP | POINTER_FLAG_INRANGE;
+
+    /// A message-only window with winit's window data, and the touches it reported.
+    struct TestWindow {
+        window: HWND,
+        data: WindowData,
+        touches: Rc<RefCell<Vec<Touch>>>,
+    }
+
+    impl TestWindow {
+        fn new() -> Self {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let window = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    0,
+                    util::get_instance_handle(),
+                    ptr::null(),
+                )
+            };
+            assert_ne!(window, 0);
+
+            let runner = Rc::new(EventLoopRunner::new(0));
+            let touches = Rc::new(RefCell::new(Vec::new()));
+            let seen = Rc::clone(&touches);
+            // The handler owns everything it captures and is cleared when the window is dropped.
+            unsafe {
+                runner.set_event_handler(move |event| {
+                    if let Event::WindowEvent { event: WindowEvent::Touch(touch), .. } = event {
+                        seen.borrow_mut().push(touch);
+                    }
+                })
+            };
+            let state = WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None);
+            let data = WindowData {
+                window_state: Arc::new(Mutex::new(state)),
+                event_loop_runner: runner,
+                key_event_builder: KeyEventBuilder::default(),
+                _file_drop_handler: None,
+                userdata_removed: Cell::new(false),
+                recurse_depth: Cell::new(0),
+                ime_reset_alive: Arc::new(AtomicBool::new(true)),
+            };
+            TestWindow { window, data, touches }
+        }
+
+        fn pointer(&self, pointer_type: POINTER_INPUT_TYPE, flags: POINTER_FLAGS, x: f64) {
+            let location = PhysicalPosition::new(x, 20.0);
+            send_pointer_touch(self.window, &self.data, pointer_type, flags, PEN, location, None);
+        }
+
+        /// `msg` for the pointer `id` through winit's window procedure.
+        fn message(&self, msg: u32, id: u32) {
+            let wparam = id as WPARAM;
+            unsafe { public_window_callback_inner(self.window, msg, wparam, 0, &self.data) };
+        }
+
+        /// The phases reported since the last call.
+        fn phases(&self) -> Vec<TouchPhase> {
+            self.touches.borrow_mut().drain(..).map(|touch| touch.phase).collect()
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            self.data.event_loop_runner.clear_event_handler();
+            unsafe { DestroyWindow(self.window) };
+        }
+    }
+
+    #[test]
+    fn a_hovering_pen_that_leaves_cancels_its_touch_once() {
+        // Out of range or onto another window, and onto this window's own frame.
+        for leave in [WM_POINTERLEAVE, WM_NCPOINTERUPDATE] {
+            let window = TestWindow::new();
+            window.pointer(PT_PEN, HOVER, 10.0);
+            window.pointer(PT_PEN, HOVER, 30.0);
+            window.touches.borrow_mut().clear();
+            window.message(leave, PEN);
+            window.message(leave, PEN);
+            assert_eq!(*window.touches.borrow(), vec![Touch {
+                device_id: DEVICE_ID,
+                phase: TouchPhase::Cancelled,
+                location: PhysicalPosition::new(30.0, 20.0),
+                force: None,
+                id: PEN as u64,
+            }]);
+
+            // Back over the window, the pen hovers and leaves as before.
+            window.touches.borrow_mut().clear();
+            window.pointer(PT_PEN, HOVER, 10.0);
+            window.message(leave, PEN);
+            assert_eq!(window.phases(), [TouchPhase::Moved, TouchPhase::Cancelled]);
+        }
+    }
+
+    #[test]
+    fn a_stroke_past_the_edge_goes_on_until_the_pen_is_lifted() {
+        let window = TestWindow::new();
+        window.pointer(PT_PEN, HOVER, 10.0);
+        window.pointer(PT_PEN, DOWN, 10.0);
+        window.pointer(PT_PEN, DRAG, -50.0);
+        window.message(WM_POINTERLEAVE, PEN);
+        window.pointer(PT_PEN, DRAG, -60.0);
+        window.pointer(PT_PEN, UP, -60.0);
+        window.message(WM_POINTERLEAVE, PEN);
+        assert_eq!(window.phases(), [
+            TouchPhase::Moved,
+            TouchPhase::Started,
+            TouchPhase::Moved,
+            TouchPhase::Moved,
+            TouchPhase::Ended
+        ]);
+    }
+
+    #[test]
+    fn another_pointer_that_leaves_keeps_the_pen() {
+        let window = TestWindow::new();
+        window.pointer(PT_PEN, HOVER, 10.0);
+        window.message(WM_POINTERLEAVE, PEN + 1);
+        assert_eq!(window.phases(), [TouchPhase::Moved]);
+        window.message(WM_POINTERLEAVE, PEN);
+        assert_eq!(window.phases(), [TouchPhase::Cancelled]);
+    }
+
+    #[test]
+    fn a_lifted_finger_that_leaves_sends_nothing_more() {
+        let window = TestWindow::new();
+        window.pointer(PT_TOUCH, DOWN, 10.0);
+        window.pointer(PT_TOUCH, UP, 10.0);
+        window.message(WM_POINTERLEAVE, PEN);
+        assert_eq!(window.phases(), [TouchPhase::Started, TouchPhase::Ended]);
     }
 }
 
