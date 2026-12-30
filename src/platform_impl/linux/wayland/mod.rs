@@ -16,6 +16,7 @@ pub use output::{MonitorHandle, VideoModeHandle};
 pub use window::Window;
 
 pub(crate) mod clipboard;
+pub(crate) mod drag_source;
 mod event_loop;
 mod output;
 mod seat;

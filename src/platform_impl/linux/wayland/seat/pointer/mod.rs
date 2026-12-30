@@ -76,6 +76,26 @@ impl PointerHandler for WinitState {
 
             let window_id = wayland::make_wid(parent_surface);
 
+            // Remember the held press, which a drag out of the window starts from. This runs
+            // before the window is locked, since it can call the application's drag handler.
+            match event.kind {
+                PointerEventKind::Press { button, serial, .. }
+                | PointerEventKind::Release { button, serial, .. } => {
+                    self.clipboard.drags.pointer_button(
+                        &seat.id(),
+                        serial,
+                        button,
+                        matches!(event.kind, PointerEventKind::Press { .. }),
+                        (parent_surface == surface)
+                            .then_some((crate::window::WindowId(window_id), surface)),
+                    );
+                },
+                PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. } => {
+                    self.clipboard.drags.pointer_crossed(&seat.id())
+                },
+                _ => {},
+            }
+
             // Ensure that window exists.
             let mut window = match self.windows.get_mut().get_mut(&window_id) {
                 Some(window) => window.lock().unwrap(),

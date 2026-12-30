@@ -77,6 +77,8 @@ If your PR makes notable changes to Winit's features, please update this section
 - **Window resize increments**: When the window gets resized, the application can choose to snap the window's
   size to specific values.
 - **Window transparency**: Winit allows the creation of windows with a transparent background.
+- **Window blur**: Winit can ask the system to blur the background of a transparent window. On Wayland
+  this needs the `wayland-kde-blur` feature and a compositor with `org_kde_kwin_blur_manager`.
 - **Window maximization**: The windows created by winit can be maximized upon creation.
 - **Window maximization toggle**: The windows created by winit can be maximized and unmaximized after
   creation.
@@ -119,6 +121,7 @@ If your PR makes notable changes to Winit's features, please update this section
 ### Windows
 * Setting the name of the internal window class
 * Setting the taskbar icon
+* `WindowAttributesExtWindows::with_tool_window` requests a tool window without taskbar or Alt-Tab entries.
 * Setting the parent window
 * Setting a menu bar
 * `WS_EX_NOREDIRECTIONBITMAP` support
@@ -143,9 +146,12 @@ If your PR makes notable changes to Winit's features, please update this section
 * Window urgency
 * X11 Window Class
 * X11 Override Redirect Flag
+* `WindowAttributesExtX11::with_skip_taskbar` keeps a window off the taskbar.
 * GTK Theme Variant
 * Base window size
 * Setting the X11 parent window
+* `WindowExtX11::release_pointer_grab` lets another connection grab the pointer from a held button.
+* `platform::wayland::Clipboard::start_drag` starts a drag out of a window on Wayland.
 
 ### iOS
 * Get the `UIScreen` object pointer
