@@ -113,3 +113,4 @@ changelog entry.
 - On X11, a window created hidden, or hidden and shown again, gets its window level when it is shown.
   Window managers ignore a level requested while the window is hidden, so a window created hidden with
   `WindowLevel::AlwaysOnTop` stayed among the ordinary windows.
+- On X11, a maximized window that went fullscreen leaves fullscreen again on Mutter and Muffin.
