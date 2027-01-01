@@ -9,14 +9,14 @@ use smol_str::SmolStr;
 use std::os::unix::io::OwnedFd;
 use tracing::warn;
 use xkbcommon_dl::{
-    self as xkb, xkb_compose_status, xkb_context, xkb_context_flags, xkbcommon_compose_handle,
-    xkbcommon_handle, XkbCommon, XkbCommonCompose,
+    self as xkb, xkb_compose_status, xkb_context, xkb_context_flags, xkb_layout_index_t,
+    xkbcommon_compose_handle, xkbcommon_handle, XkbCommon, XkbCommonCompose,
 };
 #[cfg(x11_platform)]
 use {x11_dl::xlib_xcb::xcb_connection_t, xkbcommon_dl::x11::xkbcommon_x11_handle};
 
 use crate::event::{ElementState, KeyEvent};
-use crate::keyboard::{Key, KeyLocation};
+use crate::keyboard::{Key, KeyLocation, KeyboardLayout};
 use crate::platform_impl::KeyEventExtra;
 
 mod compose;
@@ -62,6 +62,13 @@ pub struct Context {
     _compose_table: Option<XkbComposeTable>,
     context: XkbContext,
     scratch_buffer: Vec<u8>,
+    /// The layout the user has switched to. The one in `state` also follows X11 key events, which
+    /// another client can send with a different layout.
+    active_layout: xkb_layout_index_t,
+    /// What the focused window was last told, or `None` when it wasn't told yet.
+    reported_layout: Option<KeyboardLayout>,
+    /// Whether the keymap or the active layout changed since `reported_layout` was read.
+    layout_changed: bool,
 }
 
 impl Context {
@@ -92,6 +99,9 @@ impl Context {
             _compose_table: compose_table,
             context,
             scratch_buffer: Vec::with_capacity(8),
+            active_layout: 0,
+            reported_layout: None,
+            layout_changed: false,
         })
     }
 
@@ -131,10 +141,12 @@ impl Context {
     #[cfg(wayland_platform)]
     pub fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
         let keymap = XkbKeymap::from_fd(&self.context, fd, size);
-        let state = keymap.as_ref().and_then(XkbState::new_wayland);
+        let state = keymap.as_ref().and_then(XkbState::new);
         if keymap.is_none() || state.is_none() {
             warn!("failed to update xkb keymap");
         }
+        // The active layout stays until the compositor sends the next one with `Modifiers`.
+        self.layout_changed = true;
         self.state = state;
         self.keymap = keymap;
     }
@@ -146,8 +158,44 @@ impl Context {
         if keymap.is_none() || state.is_none() {
             warn!("failed to update xkb keymap");
         }
+        self.active_layout = state.as_ref().map_or(0, XkbState::active_layout);
+        self.layout_changed = true;
         self.state = state;
         self.keymap = keymap;
+    }
+
+    /// Set the layout that the X server or the compositor says is active.
+    pub fn set_active_layout(&mut self, layout: xkb_layout_index_t) {
+        self.layout_changed |= self.active_layout != layout;
+        self.active_layout = layout;
+    }
+
+    /// The newly focused window has to be told the keyboard layout.
+    pub fn focus_changed(&mut self) {
+        self.reported_layout = None;
+    }
+
+    /// What the keys type on the active layout, if the focused window wasn't told yet. Empty when
+    /// the keymap couldn't be read, so that the window doesn't keep an outdated layout.
+    pub fn keyboard_layout_to_report(&mut self) -> Option<KeyboardLayout> {
+        // Modifiers change often, the layout doesn't.
+        if self.reported_layout.is_some() && !self.layout_changed {
+            return None;
+        }
+        self.layout_changed = false;
+
+        let compose_state = self.compose_state2.as_mut();
+        let layout = self
+            .keymap
+            .as_ref()
+            .and_then(|keymap| keymap.keyboard_layout(self.active_layout, compose_state))
+            .unwrap_or_else(|| KeyboardLayout::from_fn(|_, _| None));
+        if self.reported_layout.as_ref() == Some(&layout) {
+            return None;
+        }
+
+        self.reported_layout = Some(layout.clone());
+        Some(layout)
     }
 
     /// Key builder context with the user provided xkb state.
@@ -274,22 +322,11 @@ impl<'a, 'b> KeyEventResults<'a, 'b> {
         };
 
         if let ComposeStatus::Accepted(xkb_compose_status::XKB_COMPOSE_COMPOSING) = self.compose {
+            // This function only concerns itself with a single keypress, so the second press of
+            // the dead key is simulated on another compose state.
             let compose_state = self.context.compose_state2.as_mut().unwrap();
-            // When pressing a dead key twice, the non-combining variant of that character will
-            // be produced. Since this function only concerns itself with a single keypress, we
-            // simulate this double press here by feeding the keysym to the compose state
-            // twice.
-
-            compose_state.feed(self.keysym);
-            if matches!(compose_state.feed(self.keysym), ComposeStatus::Accepted(_)) {
-                // Extracting only a single `char` here *should* be fine, assuming that no
-                // dead key's non-combining variant ever occupies more than one `char`.
-                let text = compose_state.get_string(self.context.scratch_buffer);
-                let key = Key::Dead(text.and_then(|s| s.chars().next()));
-                (key, location)
-            } else {
-                (key, location)
-            }
+            let accent = compose_state.dead_key_accent(self.keysym, self.context.scratch_buffer);
+            (accent.map_or(key, Key::Dead), location)
         } else {
             let key = self
                 .composed_text()

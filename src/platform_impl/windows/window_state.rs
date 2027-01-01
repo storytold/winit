@@ -1,6 +1,6 @@
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
 use crate::icon::Icon;
-use crate::keyboard::ModifiersState;
+use crate::keyboard::{KeyboardLayout, ModifiersState};
 use crate::platform_impl::platform::ime_caret::SystemCaret;
 use crate::platform_impl::platform::{event_loop, util, Fullscreen, SelectedCursor};
 use crate::window::{Theme, WindowAttributes};
@@ -39,6 +39,8 @@ pub(crate) struct WindowState {
     pub scale_factor: f64,
 
     pub modifiers_state: ModifiersState,
+    /// The keyboard layout the window was last told since it got the focus.
+    pub reported_layout: Option<KeyboardLayout>,
     pub fullscreen: Option<Fullscreen>,
     pub current_theme: Theme,
     pub preferred_theme: Option<Theme>,
@@ -166,6 +168,7 @@ impl WindowState {
             scale_factor,
 
             modifiers_state: ModifiersState::default(),
+            reported_layout: None,
             fullscreen: None,
             current_theme,
             preferred_theme,

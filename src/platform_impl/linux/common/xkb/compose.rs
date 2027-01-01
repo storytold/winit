@@ -1,7 +1,7 @@
 //! XKB compose handling.
 
 use std::env;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::ops::Deref;
 use std::os::unix::ffi::OsStringExt;
 use std::ptr::NonNull;
@@ -29,6 +29,10 @@ impl XkbComposeTable {
             .unwrap_or_else(|| "C".into());
         let locale = CString::new(locale.into_vec()).unwrap();
 
+        Self::from_locale(context, &locale)
+    }
+
+    pub fn from_locale(context: &XkbContext, locale: &CStr) -> Option<Self> {
         let table = unsafe {
             (XKBCH.xkb_compose_table_new_from_locale)(
                 context.as_ptr(),
@@ -92,6 +96,26 @@ impl XkbComposeState {
                 ComposeStatus::Accepted(self.status())
             },
         }
+    }
+
+    /// The character that pressing the dead key `keysym` twice gives, which is its non-combining
+    /// variant. `Some(None)` when there is none, and `None` when the key isn't a dead one.
+    pub fn dead_key_accent(
+        &mut self,
+        keysym: xkb_keysym_t,
+        scratch_buffer: &mut Vec<u8>,
+    ) -> Option<Option<char>> {
+        self.reset();
+        if !matches!(
+            self.feed(keysym),
+            ComposeStatus::Accepted(xkb_compose_status::XKB_COMPOSE_COMPOSING)
+        ) {
+            return None;
+        }
+        self.feed(keysym);
+        // Extracting only a single `char` here *should* be fine, assuming that no
+        // dead key's non-combining variant ever occupies more than one `char`.
+        Some(self.get_string(scratch_buffer).and_then(|s| s.chars().next()))
     }
 
     #[inline]

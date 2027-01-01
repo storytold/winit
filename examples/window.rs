@@ -382,6 +382,18 @@ impl ApplicationHandler<UserEvent> for Application {
                 window.modifiers = modifiers.state();
                 info!("Modifiers changed to {:?}", window.modifiers);
             },
+            WindowEvent::KeyboardLayoutChanged(layout) => {
+                let typed = |key: Option<&Key>| match key {
+                    Some(Key::Character(text)) => text.to_string(),
+                    Some(Key::Dead(Some(accent))) => format!("dead {accent}"),
+                    Some(Key::Dead(None)) => "dead".to_owned(),
+                    _ => "nothing".to_owned(),
+                };
+                info!("Keyboard layout of Window={window_id:?}:");
+                for (code, plain, shifted) in layout.keys() {
+                    info!("  {code:?}: {}, with Shift {}", typed(plain), typed(shifted));
+                }
+            },
             WindowEvent::MouseWheel { delta, .. } => match delta {
                 MouseScrollDelta::LineDelta(x, y) => {
                     info!("Mouse wheel Line Delta: ({x},{y})");

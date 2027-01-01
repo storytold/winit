@@ -54,14 +54,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    WM_INPUT, WM_INPUTLANGCHANGE, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
@@ -908,6 +908,9 @@ static EXEC_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::ExecMsg\0");
 // Message sent by a `Window` when it wants to be destroyed by the main thread.
 // WPARAM and LPARAM are unused.
 pub(crate) static DESTROY_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::DestroyMsg\0");
+// Message a window posts to itself when the keyboard layout changed. WPARAM and LPARAM are unused.
+static KEYBOARD_LAYOUT_CHANGED_MSG_ID: LazyMessageId =
+    LazyMessageId::new("Winit::KeyboardLayoutChanged\0");
 // WPARAM is a bool specifying the `WindowFlags::MARKER_RETAIN_STATE_ON_SIZE` flag. See the
 // documentation in the `window_state` module for more information.
 pub(crate) static SET_RETAIN_STATE_ON_SIZE_MSG_ID: LazyMessageId =
@@ -1057,6 +1060,26 @@ fn update_modifiers(window: HWND, userdata: &WindowData) {
     }
 }
 
+/// Tell the window the active keyboard layout, if it wasn't told yet.
+fn update_keyboard_layout(window: HWND, userdata: &WindowData) {
+    use crate::event::WindowEvent::KeyboardLayoutChanged;
+
+    let layout = LAYOUT_CACHE.lock().unwrap().get_current_layout().1.keyboard_layout();
+
+    let mut window_state = userdata.window_state_lock();
+    if window_state.reported_layout.as_ref() != Some(&layout) {
+        window_state.reported_layout = Some(layout.clone());
+
+        // Drop lock
+        drop(window_state);
+
+        userdata.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(window)),
+            event: KeyboardLayoutChanged(layout),
+        });
+    }
+}
+
 unsafe fn gain_active_focus(window: HWND, userdata: &WindowData) {
     use crate::event::WindowEvent::Focused;
 
@@ -1066,6 +1089,9 @@ unsafe fn gain_active_focus(window: HWND, userdata: &WindowData) {
         window_id: RootWindowId(WindowId(window)),
         event: Focused(true),
     });
+
+    userdata.window_state_lock().reported_layout = None;
+    update_keyboard_layout(window, userdata);
 }
 
 /// Reports that no modifier is held. The keyboard builder has already sent the releases of the
@@ -2210,6 +2236,13 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::DefWindowProc(wparam);
         },
 
+        // Windows sends this while it switches the layout, and the switch waits for the answer. The
+        // app is told afterwards, from the message queue, so it can't hold the switch up.
+        WM_INPUTLANGCHANGE => {
+            unsafe { PostMessageW(window, KEYBOARD_LAYOUT_CHANGED_MSG_ID.get(), 0, 0) };
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
         WM_SETCURSOR => {
             let set_cursor_to = {
                 let window_state = userdata.window_state_lock();
@@ -2499,6 +2532,12 @@ unsafe fn public_window_callback_inner(
         _ => {
             if msg == DESTROY_MSG_ID.get() {
                 unsafe { DestroyWindow(window) };
+                result = ProcResult::Value(0);
+            } else if msg == KEYBOARD_LAYOUT_CHANGED_MSG_ID.get() {
+                // A window without the focus is told the layout when it gets the focus.
+                if userdata.window_state_lock().has_active_focus() {
+                    update_keyboard_layout(window, userdata);
+                }
                 result = ProcResult::Value(0);
             } else if msg == SET_RETAIN_STATE_ON_SIZE_MSG_ID.get() {
                 let mut window_state = userdata.window_state_lock();

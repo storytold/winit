@@ -22,8 +22,8 @@ pub struct XkbState {
 }
 
 impl XkbState {
-    #[cfg(wayland_platform)]
-    pub fn new_wayland(keymap: &XkbKeymap) -> Option<Self> {
+    /// A state with no modifiers, on the keymap's first layout.
+    pub fn new(keymap: &XkbKeymap) -> Option<Self> {
         let state = NonNull::new(unsafe { (XKBH.xkb_state_new)(keymap.as_ptr()) })?;
         Some(Self::new_inner(state))
     }
@@ -50,6 +50,18 @@ impl XkbState {
 
     pub fn layout(&mut self, key: xkb_keycode_t) -> xkb_layout_index_t {
         unsafe { (XKBH.xkb_state_key_get_layout)(self.state.as_ptr(), key) }
+    }
+
+    /// The layout the user has switched to. A key that has fewer layouts uses another one, see
+    /// [`Self::layout`].
+    #[cfg(x11_platform)]
+    pub fn active_layout(&self) -> xkb_layout_index_t {
+        unsafe {
+            (XKBH.xkb_state_serialize_layout)(
+                self.state.as_ptr(),
+                xkb_state_component::XKB_STATE_LAYOUT_EFFECTIVE,
+            )
+        }
     }
 
     #[cfg(x11_platform)]

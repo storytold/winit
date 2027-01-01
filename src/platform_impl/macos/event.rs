@@ -9,8 +9,8 @@ use smol_str::SmolStr;
 
 use crate::event::{ElementState, KeyEvent, Modifiers};
 use crate::keyboard::{
-    Key, KeyCode, KeyLocation, ModifiersKeys, ModifiersState, NamedKey, NativeKey, NativeKeyCode,
-    PhysicalKey,
+    Key, KeyCode, KeyLocation, KeyboardLayout, ModifiersKeys, ModifiersState, NamedKey, NativeKey,
+    NativeKeyCode, PhysicalKey,
 };
 use crate::platform_impl::platform::command_key::{is_key_text, uc_modifier_state};
 use crate::platform_impl::platform::ffi;
@@ -29,57 +29,129 @@ pub fn get_modifierless_char(scancode: u16) -> Key {
 
 /// The key's character in the current layout with `UCKeyTranslate`'s `modifiers`.
 fn translate_key(scancode: u16, modifiers: u32) -> Key {
-    let mut string = [0; 16];
-    let input_source;
-    let layout;
-    unsafe {
-        input_source = ffi::TISCopyCurrentKeyboardLayoutInputSource();
+    CurrentLayout::get()
+        .and_then(|layout| layout.key_text(scancode, modifiers))
+        .map(Key::Character)
+        .unwrap_or(Key::Unidentified(NativeKey::MacOS(scancode)))
+}
+
+/// What the keys type on the current layout. Empty when the layout can't be read, so that the
+/// window doesn't keep an outdated one.
+pub fn keyboard_layout() -> KeyboardLayout {
+    let Some(layout) = CurrentLayout::get() else {
+        return KeyboardLayout::from_fn(|_, _| None);
+    };
+    let is_iso = unsafe { ffi::KBGetLayoutType(layout.keyboard_type.into()) } == ffi::kKeyboardISO;
+
+    KeyboardLayout::from_fn(|code, shift| {
+        let scancode = match code {
+            // On ISO keyboards, 0x32 is the key next to the left Shift, and the one next to 1 is
+            // 0x0a. `scancode_to_physicalkey` gives `Backquote` for both.
+            KeyCode::Backquote if is_iso => 0x0a,
+            _ => physicalkey_to_scancode(PhysicalKey::Code(code))? as u16,
+        };
+        let modifiers = uc_modifier_state(shift, false);
+        let text = layout.key_text(scancode, modifiers).filter(|text| is_key_text(text))?;
+        if layout.is_dead_key(scancode, modifiers) {
+            Some(Key::Dead(text.chars().next()))
+        } else {
+            Some(Key::Character(text))
+        }
+    })
+}
+
+/// An input source this code owns.
+struct InputSource(ffi::TISInputSourceRef);
+
+impl Drop for InputSource {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0 as *mut c_void) };
+    }
+}
+
+/// The keyboard layout that is selected now, and the type of the keyboard used last.
+struct CurrentLayout {
+    /// Owned by `_input_source`.
+    layout: *const ffi::UCKeyboardLayout,
+    _input_source: InputSource,
+    keyboard_type: u8,
+}
+
+impl CurrentLayout {
+    fn get() -> Option<Self> {
+        let input_source = unsafe { ffi::TISCopyCurrentKeyboardLayoutInputSource() };
         if input_source.is_null() {
             tracing::error!("`TISCopyCurrentKeyboardLayoutInputSource` returned null ptr");
-            return Key::Unidentified(NativeKey::MacOS(scancode));
+            return None;
         }
-        let layout_data =
-            ffi::TISGetInputSourceProperty(input_source, ffi::kTISPropertyUnicodeKeyLayoutData);
+        let input_source = InputSource(input_source);
+        let layout_data = unsafe {
+            ffi::TISGetInputSourceProperty(input_source.0, ffi::kTISPropertyUnicodeKeyLayoutData)
+        };
         if layout_data.is_null() {
-            CFRelease(input_source as *mut c_void);
             tracing::error!("`TISGetInputSourceProperty` returned null ptr");
-            return Key::Unidentified(NativeKey::MacOS(scancode));
+            return None;
         }
-        layout = CFDataGetBytePtr(layout_data as CFDataRef) as *const ffi::UCKeyboardLayout;
+        let layout = unsafe { CFDataGetBytePtr(layout_data as CFDataRef) };
+        let keyboard_type = run_on_main(|_mtm| unsafe { ffi::LMGetKbdType() });
+        Some(Self { layout: layout.cast(), _input_source: input_source, keyboard_type })
     }
-    let keyboard_type = run_on_main(|_mtm| unsafe { ffi::LMGetKbdType() });
 
-    let mut result_len = 0;
-    let mut dead_keys = 0;
-    let translate_result = unsafe {
-        ffi::UCKeyTranslate(
-            layout,
+    /// The text of the key with `UCKeyTranslate`'s `modifiers`; of a dead key, its accent.
+    fn key_text(&self, scancode: u16, modifiers: u32) -> Option<SmolStr> {
+        let (text, _) = self.translate(
             scancode,
             ffi::kUCKeyActionDisplay,
             modifiers,
-            keyboard_type as u32,
             ffi::kUCKeyTranslateNoDeadKeysMask,
-            &mut dead_keys,
-            string.len() as ffi::UniCharCount,
-            &mut result_len,
-            string.as_mut_ptr(),
-        )
-    };
-    unsafe {
-        CFRelease(input_source as *mut c_void);
-    }
-    if translate_result != 0 {
-        tracing::error!("`UCKeyTranslate` returned with the non-zero value: {}", translate_result);
-        return Key::Unidentified(NativeKey::MacOS(scancode));
-    }
-    if result_len == 0 {
-        // This is fine - not all keys have text representation.
+        )?;
+        // No text is fine - not all keys have text representation.
         // For instance, users that have mapped the `Fn` key to toggle
         // keyboard layouts will hit this code path.
-        return Key::Unidentified(NativeKey::MacOS(scancode));
+        (!text.is_empty()).then(|| SmolStr::new(text))
     }
-    let chars = String::from_utf16_lossy(&string[0..result_len as usize]);
-    Key::Character(SmolStr::new(chars))
+
+    /// Whether pressing the key types nothing by itself but changes what the next key types.
+    fn is_dead_key(&self, scancode: u16, modifiers: u32) -> bool {
+        self.translate(scancode, ffi::kUCKeyActionDown, modifiers, 0)
+            .is_some_and(|(_, dead_keys)| dead_keys != 0)
+    }
+
+    /// Calls `UCKeyTranslate` with no dead key pressed before. Returns the text and the state for
+    /// the next key.
+    fn translate(
+        &self,
+        scancode: u16,
+        action: u16,
+        modifiers: u32,
+        options: ffi::OptionBits,
+    ) -> Option<(String, u32)> {
+        let mut string = [0; 16];
+        let mut result_len = 0;
+        let mut dead_keys = 0;
+        let translate_result = unsafe {
+            ffi::UCKeyTranslate(
+                self.layout,
+                scancode,
+                action,
+                modifiers,
+                self.keyboard_type as u32,
+                options,
+                &mut dead_keys,
+                string.len() as ffi::UniCharCount,
+                &mut result_len,
+                string.as_mut_ptr(),
+            )
+        };
+        if translate_result != 0 {
+            tracing::error!(
+                "`UCKeyTranslate` returned with the non-zero value: {}",
+                translate_result
+            );
+            return None;
+        }
+        Some((String::from_utf16_lossy(&string[0..result_len as usize]), dead_keys))
+    }
 }
 
 // Ignores all modifiers except for SHIFT (yes, even ALT is ignored).

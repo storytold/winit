@@ -19,15 +19,16 @@ use objc2_app_kit::{
     NSWindowSharingType, NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    ns_string, CGFloat, MainThreadMarker, NSArray, NSCopying, NSDictionary, NSKeyValueChangeKey,
-    NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSObject,
-    NSObjectNSDelayedPerforming, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint,
-    NSRect, NSSize, NSString,
+    ns_string, CGFloat, MainThreadMarker, NSArray, NSCopying, NSDictionary,
+    NSDistributedNotificationCenter, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
+    NSKeyValueChangeOldKey, NSKeyValueObservingOptions, NSObject, NSObjectNSDelayedPerforming,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use tracing::{trace, warn};
 
 use super::app_state::ApplicationDelegate;
 use super::cursor::cursor_from_icon;
+use super::event::keyboard_layout;
 use super::monitor::{self, flip_window_screen_coordinates, get_display_id};
 use super::observer::RunLoop;
 use super::view::WinitView;
@@ -36,6 +37,7 @@ use super::{ffi, Fullscreen, MonitorHandle, OsError, WindowId};
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::event::{InnerSizeWriter, WindowEvent};
+use crate::keyboard::KeyboardLayout;
 use crate::platform::macos::{ImeDeleteSurrounding, OptionAsAlt, WindowExtMacOS};
 use crate::window::{
     Cursor, CursorGrabMode, Icon, ImePurpose, ResizeDirection, Theme, UserAttentionType,
@@ -415,6 +417,8 @@ pub(crate) struct State {
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
     is_borderless_game: Cell<bool>,
+    /// The keyboard layout the window was last told since it got the focus.
+    reported_layout: RefCell<Option<KeyboardLayout>>,
 }
 
 declare_class!(
@@ -522,6 +526,8 @@ declare_class!(
             // TODO: center the cursor if the window had mouse grab when it
             // lost focus
             self.queue_event(WindowEvent::Focused(true));
+            self.ivars().reported_layout.replace(None);
+            self.report_keyboard_layout();
         }
 
         #[method(windowDidResignKey:)]
@@ -840,6 +846,15 @@ declare_class!(
             }
         }
 
+        #[method(winitKeyboardLayoutChanged:)]
+        fn keyboard_layout_changed(&self, _: Option<&AnyObject>) {
+            trace_scope!("winitKeyboardLayoutChanged:");
+            // Another window is told the layout when it gets the focus.
+            if self.window().isKeyWindow() {
+                self.report_keyboard_layout();
+            }
+        }
+
         #[method(observeValueForKeyPath:ofObject:change:context:)]
         fn observe_value(
             &self,
@@ -890,10 +905,22 @@ declare_class!(
     }
 );
 
+/// The name of the notification that the user switched the keyboard layout.
+fn keyboard_layout_notification() -> &'static NSString {
+    // SAFETY: `CFString` is toll-free bridged to `NSString`, and the constant lives as long as the
+    // program.
+    unsafe { &*ffi::kTISNotifySelectedKeyboardInputSourceChanged.cast::<NSString>() }
+}
+
 impl Drop for WindowDelegate {
     fn drop(&mut self) {
         unsafe {
             self.window().removeObserver_forKeyPath(self, ns_string!("effectiveAppearance"));
+            NSDistributedNotificationCenter::defaultCenter().removeObserver_name_object(
+                self,
+                Some(keyboard_layout_notification()),
+                None,
+            );
         }
     }
 }
@@ -1145,6 +1172,7 @@ impl WindowDelegate {
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
             is_borderless_game: Cell::new(attrs.platform_specific.borderless_game),
+            reported_layout: RefCell::new(None),
         });
         let delegate: Retained<WindowDelegate> = unsafe { msg_send_id![super(delegate), init] };
 
@@ -1155,6 +1183,18 @@ impl WindowDelegate {
             });
         }
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+        // Listen for changes of the keyboard layout.
+        //
+        // SAFETY: The observer is un-registered in the `Drop` of the delegate.
+        unsafe {
+            NSDistributedNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &delegate,
+                sel!(winitKeyboardLayoutChanged:),
+                Some(keyboard_layout_notification()),
+                None,
+            );
+        }
 
         // Listen for theme change event.
         //
@@ -1233,6 +1273,15 @@ impl WindowDelegate {
 
     pub(crate) fn queue_event(&self, event: WindowEvent) {
         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
+    }
+
+    /// Tell the window the current keyboard layout, if it wasn't told yet.
+    fn report_keyboard_layout(&self) {
+        let layout = keyboard_layout();
+        let previous = self.ivars().reported_layout.replace(Some(layout.clone()));
+        if previous.as_ref() != Some(&layout) {
+            self.queue_event(WindowEvent::KeyboardLayoutChanged(layout));
+        }
     }
 
     fn handle_scale_factor_changed(&self, scale_factor: CGFloat) {

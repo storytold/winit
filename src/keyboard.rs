@@ -69,6 +69,8 @@
 //
 // --------- END OF W3C SHORT NOTICE ---------------------------------------------------------------
 
+use std::sync::Arc;
+
 use bitflags::bitflags;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -1605,6 +1607,113 @@ impl Key {
         }
     }
 }
+
+/// What the writing keys type on a keyboard layout, without modifiers and with
+/// <kbd>Shift</kbd>.
+///
+/// The writing keys are the ones whose character depends on the layout: the letters, the digits
+/// above them and the punctuation around both. Space, the numpad and keys such as
+/// <kbd>Enter</kbd> are left out.
+///
+/// It is the layout's answer, not the keyboard's: a key can be in it that the user's keyboard
+/// doesn't have, such as [`KeyCode::IntlBackslash`].
+///
+/// Delivered with [`WindowEvent::KeyboardLayoutChanged`]. Cloning it is cheap.
+///
+/// [`WindowEvent::KeyboardLayoutChanged`]: crate::event::WindowEvent::KeyboardLayoutChanged
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardLayout {
+    /// The keys that type something, each without and with Shift.
+    keys: Arc<[(KeyCode, [Option<Key>; 2])]>,
+}
+
+impl KeyboardLayout {
+    /// Asks `key` what each writing key types, without (`false`) and with (`true`)
+    /// <kbd>Shift</kbd>. Answers other than [`Key::Character`] and [`Key::Dead`] are left out.
+    ///
+    /// Winit builds the layouts it reports with this. It is public so that code which handles
+    /// them can be tested.
+    pub fn from_fn(mut key: impl FnMut(KeyCode, bool) -> Option<Key>) -> Self {
+        let mut typed = |code, shift| {
+            key(code, shift).filter(|key| matches!(key, Key::Character(_) | Key::Dead(_)))
+        };
+        let keys = WRITING_KEYS
+            .iter()
+            .map(|&code| (code, [typed(code, false), typed(code, true)]))
+            .filter(|(_, typed)| typed.iter().any(Option::is_some))
+            .collect();
+        Self { keys }
+    }
+
+    /// What the key at `code` types, without modifiers or with <kbd>Shift</kbd>.
+    ///
+    /// This is [`Key::Character`], or [`Key::Dead`] with the accent for a dead key. It is `None`
+    /// when the key types nothing and when it isn't a writing key.
+    pub fn key(&self, code: KeyCode, shift: bool) -> Option<&Key> {
+        let (_, typed) = self.keys.iter().find(|(key, _)| *key == code)?;
+        typed[usize::from(shift)].as_ref()
+    }
+
+    /// The keys that type something, each with what it types without modifiers and with
+    /// <kbd>Shift</kbd>.
+    pub fn keys(&self) -> impl Iterator<Item = (KeyCode, Option<&Key>, Option<&Key>)> + '_ {
+        self.keys.iter().map(|(code, [plain, shifted])| (*code, plain.as_ref(), shifted.as_ref()))
+    }
+}
+
+/// The keys a [`KeyboardLayout`] describes.
+pub(crate) const WRITING_KEYS: [KeyCode; 50] = [
+    KeyCode::Backquote,
+    KeyCode::Digit1,
+    KeyCode::Digit2,
+    KeyCode::Digit3,
+    KeyCode::Digit4,
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+    KeyCode::Digit8,
+    KeyCode::Digit9,
+    KeyCode::Digit0,
+    KeyCode::Minus,
+    KeyCode::Equal,
+    KeyCode::IntlYen,
+    KeyCode::KeyQ,
+    KeyCode::KeyW,
+    KeyCode::KeyE,
+    KeyCode::KeyR,
+    KeyCode::KeyT,
+    KeyCode::KeyY,
+    KeyCode::KeyU,
+    KeyCode::KeyI,
+    KeyCode::KeyO,
+    KeyCode::KeyP,
+    KeyCode::BracketLeft,
+    KeyCode::BracketRight,
+    KeyCode::Backslash,
+    KeyCode::KeyA,
+    KeyCode::KeyS,
+    KeyCode::KeyD,
+    KeyCode::KeyF,
+    KeyCode::KeyG,
+    KeyCode::KeyH,
+    KeyCode::KeyJ,
+    KeyCode::KeyK,
+    KeyCode::KeyL,
+    KeyCode::Semicolon,
+    KeyCode::Quote,
+    KeyCode::IntlBackslash,
+    KeyCode::KeyZ,
+    KeyCode::KeyX,
+    KeyCode::KeyC,
+    KeyCode::KeyV,
+    KeyCode::KeyB,
+    KeyCode::KeyN,
+    KeyCode::KeyM,
+    KeyCode::Comma,
+    KeyCode::Period,
+    KeyCode::Slash,
+    KeyCode::IntlRo,
+];
 
 /// The location of the key on the keyboard.
 ///

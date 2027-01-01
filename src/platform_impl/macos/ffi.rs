@@ -180,13 +180,20 @@ pub type UniChar = std::os::raw::c_ushort;
 pub type OSStatus = i32;
 
 #[allow(non_upper_case_globals)]
+pub const kUCKeyActionDown: u16 = 0;
+#[allow(non_upper_case_globals)]
 pub const kUCKeyActionDisplay: u16 = 3;
 #[allow(non_upper_case_globals)]
 pub const kUCKeyTranslateNoDeadKeysMask: OptionBits = 1;
 
+/// What `KBGetLayoutType` answers for a keyboard with the ISO shape.
+#[allow(non_upper_case_globals)]
+pub const kKeyboardISO: u32 = u32::from_be_bytes(*b"ISO ");
+
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
     pub static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    pub static kTISNotifySelectedKeyboardInputSourceChanged: CFStringRef;
 
     #[allow(non_snake_case)]
     pub fn TISGetInputSourceProperty(
@@ -197,6 +204,9 @@ extern "C" {
     pub fn TISCopyCurrentKeyboardLayoutInputSource() -> TISInputSourceRef;
 
     pub fn LMGetKbdType() -> u8;
+
+    #[allow(non_snake_case)]
+    pub fn KBGetLayoutType(iKeyboardType: i16) -> u32;
 
     #[allow(non_snake_case)]
     pub fn UCKeyTranslate(

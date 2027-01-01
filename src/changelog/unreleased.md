@@ -42,6 +42,9 @@ changelog entry.
 
 ### Added
 
+- Add `WindowEvent::KeyboardLayoutChanged` and `KeyboardLayout`, which tell the focused window what
+  each writing key types, without and with Shift, when it gets the focus and when the layout
+  changes, implemented on X11, Wayland, macOS and Windows.
 - On Wayland, add `WindowExtWayland::activate_with_token`, which activates an existing window
   with an activation token obtained elsewhere (e.g. the launcher's), consuming it.
 - On Wayland, report `HoveredFile`, `HoveredFileCancelled` and `DroppedFile` for files dragged

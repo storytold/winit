@@ -54,6 +54,10 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     WlKeymapFormat::XkbV1 => {
                         let context = &mut keyboard_state.xkb_context;
                         context.set_keymap_from_fd(fd, size as usize);
+
+                        if let Some(window_id) = *data.window_id.lock().unwrap() {
+                            report_keyboard_layout(context, &mut state.events_sink, window_id);
+                        }
                     },
                     _ => unreachable!(),
                 },
@@ -93,10 +97,23 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     state.events_sink.push_window_event(WindowEvent::Focused(true), window_id);
                 }
 
+                // The `Modifiers` event that follows has the active layout and reports it, unless
+                // there is no usable keymap.
+                keyboard_state.xkb_context.focus_changed();
+                let has_keymap = keyboard_state.xkb_context.state_mut().is_some();
+
                 // HACK: this is just for GNOME not fixing their ordering issue of modifiers.
-                if std::mem::take(&mut seat_state.modifiers_pending) {
+                let modifiers_pending = std::mem::take(&mut seat_state.modifiers_pending);
+                if modifiers_pending {
                     state.events_sink.push_window_event(
                         WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
+                        window_id,
+                    );
+                }
+                if modifiers_pending || !has_keymap {
+                    report_keyboard_layout(
+                        &mut keyboard_state.xkb_context,
+                        &mut state.events_sink,
                         window_id,
                     );
                 }
@@ -251,6 +268,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
 
                 xkb_state.update_modifiers(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 seat_state.modifiers = xkb_state.modifiers().into();
+                xkb_context.set_active_layout(group);
 
                 // HACK: part of the workaround from `WlKeyboardEvent::Enter`.
                 let window_id = match *data.window_id.lock().unwrap() {
@@ -265,6 +283,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
                     window_id,
                 );
+                report_keyboard_layout(xkb_context, &mut state.events_sink, window_id);
             },
             WlKeyboardEvent::RepeatInfo { rate, delay } => {
                 keyboard_state.repeat_info = if rate == 0 {
@@ -391,5 +410,16 @@ fn key_input(
         let event = key_context.process_key_event(keycode, state, repeat);
         let event = WindowEvent::KeyboardInput { device_id, event, is_synthetic: false };
         event_sink.push_window_event(event, window_id);
+    }
+}
+
+/// Tell the focused window the active keyboard layout, if it wasn't told yet.
+fn report_keyboard_layout(
+    xkb_context: &mut Context,
+    event_sink: &mut EventSink,
+    window_id: WindowId,
+) {
+    if let Some(layout) = xkb_context.keyboard_layout_to_report() {
+        event_sink.push_window_event(WindowEvent::KeyboardLayoutChanged(layout), window_id);
     }
 }

@@ -1356,6 +1356,8 @@ impl EventProcessor {
         );
 
         self.update_mods_from_query(window_id, &mut callback);
+        self.xkb_context.focus_changed();
+        self.send_keyboard_layout(window_id, &mut callback);
 
         // The deviceid for this event is for a keyboard instead of a pointer,
         // so we have to do a little extra work.
@@ -1640,6 +1642,7 @@ impl EventProcessor {
                         let mods = state.modifiers().into();
                         self.send_modifiers(window_id, mods, true, &mut callback);
                     }
+                    self.send_keyboard_layout(window_id, &mut callback);
                 }
             },
             xlib::XkbMapNotify => {
@@ -1655,6 +1658,7 @@ impl EventProcessor {
                     let mods = state.modifiers().into();
                     self.send_modifiers(window_id, mods, true, &mut callback);
                 }
+                self.send_keyboard_layout(window_id, &mut callback);
             },
             xlib::XkbStateNotify => {
                 let xev = unsafe { &*(xev as *const _ as *const xlib::XkbStateNotifyEvent) };
@@ -1662,6 +1666,7 @@ impl EventProcessor {
                 // Set the timestamp.
                 wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
+                self.xkb_context.set_active_layout(xev.group as u32);
                 if let Some(state) = self.xkb_context.state_mut() {
                     state.update_modifiers(
                         xev.base_mods,
@@ -1679,6 +1684,7 @@ impl EventProcessor {
 
                     let mods = state.modifiers().into();
                     self.send_modifiers(window_id, mods, true, &mut callback);
+                    self.send_keyboard_layout(window_id, &mut callback);
                 }
             },
             _ => {},
@@ -1843,6 +1849,19 @@ impl EventProcessor {
                 window_id,
                 event: WindowEvent::ModifiersChanged(self.modifiers.get().into()),
             };
+            callback(&self.target, event);
+        }
+    }
+
+    /// Send the active keyboard layout to the active window, if it wasn't sent yet.
+    fn send_keyboard_layout<T: 'static, F: FnMut(&RootAEL, Event<T>)>(
+        &mut self,
+        window_id: crate::window::WindowId,
+        callback: &mut F,
+    ) {
+        if let Some(layout) = self.xkb_context.keyboard_layout_to_report() {
+            let event =
+                Event::WindowEvent { window_id, event: WindowEvent::KeyboardLayoutChanged(layout) };
             callback(&self.target, event);
         }
     }

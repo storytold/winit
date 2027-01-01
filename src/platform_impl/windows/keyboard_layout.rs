@@ -42,7 +42,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::TextServices::HKL;
 
-use crate::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKey, PhysicalKey};
+use crate::keyboard::{
+    Key, KeyCode, KeyboardLayout, ModifiersState, NamedKey, NativeKey, PhysicalKey,
+};
 use crate::platform_impl::{loword, primarylangid, scancode_to_physicalkey};
 
 pub(crate) static LAYOUT_CACHE: Lazy<Mutex<LayoutCache>> =
@@ -248,6 +250,14 @@ impl Layout {
             }
         }
         Key::Unidentified(native_code)
+    }
+
+    /// What the keys type on this layout.
+    pub fn keyboard_layout(&self) -> KeyboardLayout {
+        KeyboardLayout::from_fn(|code, shift| {
+            let mods = if shift { WindowsModifiers::SHIFT } else { WindowsModifiers::empty() };
+            self.keys.get(&mods)?.get(&code).cloned()
+        })
     }
 }
 
