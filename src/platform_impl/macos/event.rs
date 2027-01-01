@@ -172,7 +172,12 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
             (key_from_code.clone(), key_from_code.clone(), key_from_code)
         };
 
-    let text = if is_press { logical_key.to_text().map(SmolStr::new) } else { None };
+    let text = if is_press {
+        layout_space_text(ns_event, physical_key, text_with_all_modifiers.as_ref())
+            .or_else(|| logical_key.to_text().map(SmolStr::new))
+    } else {
+        None
+    };
 
     let location = code_to_location(physical_key);
 
@@ -189,6 +194,26 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
             key_with_command,
         },
     }
+}
+
+/// The text the layout gives the Space key, which `Key::Named(NamedKey::Space)` can't carry:
+/// Shift+Space types a zero-width non-joiner on the Persian layout, and Option+Space a no-break
+/// space on many others.
+///
+/// `None` with CTRL or CMD held, as other keys don't report that text in `KeyEvent::text` either.
+fn layout_space_text(
+    ns_event: &NSEvent,
+    physical_key: PhysicalKey,
+    characters: Option<&SmolStr>,
+) -> Option<SmolStr> {
+    let shortcut = NSEventModifierFlags::NSEventModifierFlagControl
+        | NSEventModifierFlags::NSEventModifierFlagCommand;
+    if physical_key != PhysicalKey::Code(KeyCode::Space)
+        || unsafe { ns_event.modifierFlags() }.intersects(shortcut)
+    {
+        return None;
+    }
+    characters.filter(|text| is_key_text(text)).cloned()
 }
 
 pub fn code_to_key(key: PhysicalKey, scancode: u16) -> Key {
@@ -638,4 +663,60 @@ pub(crate) fn scancode_to_physicalkey(scancode: u32) -> PhysicalKey {
         0xa => KeyCode::Backquote,
         _ => return PhysicalKey::Unidentified(NativeKeyCode::MacOS(scancode as u16)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_foundation::NSString;
+
+    use super::*;
+
+    const NONE: NSEventModifierFlags = NSEventModifierFlags(0);
+    const SHIFT: NSEventModifierFlags = NSEventModifierFlags::NSEventModifierFlagShift;
+    const OPTION: NSEventModifierFlags = NSEventModifierFlags::NSEventModifierFlagOption;
+    const CONTROL: NSEventModifierFlags = NSEventModifierFlags::NSEventModifierFlagControl;
+    const COMMAND: NSEventModifierFlags = NSEventModifierFlags::NSEventModifierFlagCommand;
+
+    /// The Space key with `characters` as the layout's text for it.
+    fn space(characters: &str, modifiers: NSEventModifierFlags, is_press: bool) -> KeyEvent {
+        let characters = NSString::from_str(characters);
+        let kind = if is_press { NSEventType::KeyDown } else { NSEventType::KeyUp };
+        let event = unsafe {
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                kind,
+                NSPoint::new(0.0, 0.0),
+                modifiers,
+                0.0,
+                0,
+                None,
+                &characters,
+                &characters,
+                false,
+                0x31,
+            )
+        }
+        .expect("a key event");
+        create_key_event(&event, is_press, false)
+    }
+
+    #[test]
+    fn space_types_the_layouts_character_and_stays_the_space_key() {
+        for (characters, modifiers) in [("\u{200c}", SHIFT), ("\u{a0}", OPTION), (" ", NONE)] {
+            let event = space(characters, modifiers, true);
+            assert_eq!(event.text.as_deref(), Some(characters));
+            assert_eq!(event.logical_key, Key::Named(NamedKey::Space));
+            assert_eq!(event.physical_key, PhysicalKey::Code(KeyCode::Space));
+        }
+        assert_eq!(space("\u{200c}", SHIFT, false).text, None, "a release types nothing");
+    }
+
+    #[test]
+    fn space_without_layout_text_or_in_a_shortcut_types_a_space() {
+        for (characters, modifiers) in
+            [("", NONE), ("\u{1}", SHIFT), ("\u{a0}", CONTROL), ("\u{a0}", COMMAND)]
+        {
+            let event = space(characters, modifiers, true);
+            assert_eq!(event.text.as_deref(), Some(" "), "{characters:?} with {modifiers:?}");
+        }
+    }
 }

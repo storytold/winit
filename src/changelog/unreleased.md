@@ -51,6 +51,7 @@ changelog entry.
   a second one.
 - On Wayland, add `platform::wayland::Clipboard::start_drag`, which starts a drag out of a window
   from the pointer button held in it. The data is asked for when a program wants it.
+- On Wayland, implement `FromStr` for `Theme`, next to its `TryFrom<&str>` implementation.
 - On X11, add `WindowExtX11::release_pointer_grab`, which lets another connection grab the pointer
   while a button is held, as a drag out of the window needs.
 - On Wayland, report two-finger touchpad `PinchGesture` and `RotationGesture` on compositors that
@@ -110,3 +111,9 @@ changelog entry.
   transition ends instead of being dropped. AppKit ignores a `toggleFullScreen:` sent from
   `windowDidEnterFullScreen:`, so a window told to leave fullscreen right after entering it stayed
   fullscreen. The change is now made on the run loop's next turn.
+- On macOS, `KeyEvent::text` of the Space key is the character the keyboard layout gives, e.g. a
+  zero-width non-joiner for Shift+Space on the Persian layout or a no-break space for Option+Space,
+  instead of always a space. The logical key stays `NamedKey::Space`.
+- On X11, a window created hidden, or hidden and shown again, gets its window level when it is shown.
+  Window managers ignore a level requested while the window is hidden, so a window created hidden with
+  `WindowLevel::AlwaysOnTop` stayed among the ordinary windows.

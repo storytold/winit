@@ -60,6 +60,8 @@ pub struct SharedState {
     pub resize_increments: Option<Size>,
     pub base_size: Option<Size>,
     pub visibility: Visibility,
+    // The level the application asked for, `None` while it left the default
+    pub window_level: Option<WindowLevel>,
     pub has_focus: bool,
     // Use `Option` to not apply hittest logic when it was never requested.
     pub cursor_hittest: Option<bool>,
@@ -81,6 +83,8 @@ impl SharedState {
         Mutex::new(SharedState {
             last_monitor,
             visibility,
+            window_level: Some(window_attributes.window_level)
+                .filter(|level| *level != WindowLevel::Normal),
 
             is_resizable: window_attributes.resizable,
             is_decorated: window_attributes.decorations,
@@ -1117,6 +1121,7 @@ impl UnownedWindow {
 
     #[inline]
     pub fn set_window_level(&self, level: WindowLevel) {
+        self.shared_state_lock().window_level = Some(level);
         self.set_window_level_inner(level)
             .expect_then_ignore_error("Failed to set window-level state");
         self.xconn.flush_requests().expect("Failed to set window-level state");
@@ -1192,6 +1197,12 @@ impl UnownedWindow {
                 // `_NET_WM_STATE` after the write above. It handles this request after the map.
                 self.toggle_atom(_NET_WM_STATE_SKIP_TASKBAR, true)
                     .expect_then_ignore_error("Failed to set `_NET_WM_STATE_SKIP_TASKBAR`");
+            }
+            if let Some(level) = shared_state.window_level {
+                // A window manager ignores a level requested while the window is not mapped, and
+                // may remove the level when the window is unmapped.
+                self.set_window_level_inner(level)
+                    .expect_then_ignore_error("Failed to set window-level state");
             }
             self.xconn.flush_requests().expect("Failed to call XMapRaised");
             shared_state.visibility = Visibility::YesWait;
@@ -2051,7 +2062,7 @@ mod tests {
     }
 
     #[test]
-    fn skip_taskbar_state_is_written_before_each_map() {
+    fn window_states_are_applied_on_each_map() {
         // Runs against an X server without a window manager, for example under `xvfb-run`: the
         // test removes `_NET_WM_STATE` itself, as a window manager does on withdrawal.
         if std::env::var_os("DISPLAY").is_none() {
@@ -2093,10 +2104,45 @@ mod tests {
         let plain = event_loop
             .create_window(crate::window::Window::default_attributes().with_visible(false))
             .expect("plain window");
-        let (panel, plain) = (unowned(&panel), unowned(&plain));
+        #[allow(deprecated)]
+        let palette = event_loop
+            .create_window(
+                crate::window::Window::default_attributes()
+                    .with_visible(false)
+                    .with_window_level(WindowLevel::AlwaysOnTop),
+            )
+            .expect("always-on-top window");
+        let (panel, plain, palette) = (unowned(&panel), unowned(&plain), unowned(&palette));
         let atoms = panel.xconn.atoms();
-        let (state, skip, above) =
-            (atoms[_NET_WM_STATE], atoms[_NET_WM_STATE_SKIP_TASKBAR], atoms[_NET_WM_STATE_ABOVE]);
+        let (state, skip, above, below) = (
+            atoms[_NET_WM_STATE],
+            atoms[_NET_WM_STATE_SKIP_TASKBAR],
+            atoms[_NET_WM_STATE_ABOVE],
+            atoms[_NET_WM_STATE_BELOW],
+        );
+        // The windows' maps and state requests since the last call, in the server's order.
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Map(xproto::Window),
+            Request(xproto::Window, u32, xproto::Atom),
+        }
+        let seen = || {
+            // Both round trips finish after the server has handled the windows' earlier requests.
+            panel.xconn.xcb_connection().get_input_focus().unwrap().reply().unwrap();
+            watcher.get_input_focus().unwrap().reply().unwrap();
+            let mut seen = Vec::new();
+            while let Some(event) = watcher.poll_for_event().unwrap() {
+                match event {
+                    x11rb::protocol::Event::MapNotify(map) => seen.push(Seen::Map(map.window)),
+                    x11rb::protocol::Event::ClientMessage(message) if message.type_ == state => {
+                        let data = message.data.as_data32();
+                        seen.push(Seen::Request(message.window, data[0], data[1]));
+                    },
+                    _ => (),
+                }
+            }
+            seen
+        };
 
         assert_eq!(net_wm_state(panel), [skip], "not written before the first map");
         assert!(!net_wm_state(plain).contains(&skip), "written without being asked for");
@@ -2125,10 +2171,7 @@ mod tests {
         panel.set_visible(true);
         assert_eq!(net_wm_state(panel), [above, skip], "not restored, or other states dropped");
 
-        // Drop the messages of the shows above.
-        panel.xconn.xcb_connection().get_input_focus().unwrap().reply().unwrap();
-        watcher.get_input_focus().unwrap().reply().unwrap();
-        while watcher.poll_for_event().unwrap().is_some() {}
+        seen();
 
         panel.set_visible(false);
         panel.set_visible(true);
@@ -2137,23 +2180,39 @@ mod tests {
         plain.set_visible(true);
         assert!(!net_wm_state(plain).contains(&skip), "added on map without being asked for");
 
-        // Both round trips finish after the server has handled the windows' earlier requests.
-        panel.xconn.xcb_connection().get_input_focus().unwrap().reply().unwrap();
-        watcher.get_input_focus().unwrap().reply().unwrap();
-        let mut requests = Vec::new();
-        while let Some(event) = watcher.poll_for_event().unwrap() {
-            if let x11rb::protocol::Event::ClientMessage(message) = event {
-                if message.type_ == state {
-                    let data = message.data.as_data32();
-                    requests.push((message.window, data[0], data[1]));
-                }
-            }
-        }
         let add = util::StateOperation::Add as u32;
+        let remove = util::StateOperation::Remove as u32;
         assert_eq!(
-            requests,
-            [(panel.xwindow, add, skip)],
-            "the state is not requested once after each map of the skip-taskbar window only"
+            seen(),
+            [
+                Seen::Map(panel.xwindow),
+                Seen::Request(panel.xwindow, add, skip),
+                Seen::Map(plain.xwindow)
+            ],
+            "the taskbar state is not requested once after each map of the skip-taskbar window \
+             only"
+        );
+
+        // A window manager acts only on requests that come after the map.
+        let id = palette.xwindow;
+        let on_top =
+            [Seen::Map(id), Seen::Request(id, add, above), Seen::Request(id, remove, below)];
+        palette.set_visible(true);
+        assert_eq!(seen(), on_top, "the level is not requested after the first map");
+        palette.set_visible(true);
+        assert_eq!(seen(), [], "requested again for a window that is shown");
+        palette.set_visible(false);
+        palette.set_visible(true);
+        assert_eq!(seen(), on_top, "the level is not requested after a later map");
+
+        palette.set_visible(false);
+        palette.set_window_level(WindowLevel::Normal);
+        seen();
+        palette.set_visible(true);
+        assert_eq!(
+            seen(),
+            [Seen::Map(id), Seen::Request(id, remove, above), Seen::Request(id, remove, below)],
+            "a level changed while the window was hidden is not requested after the map"
         );
     }
 }
