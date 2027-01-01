@@ -536,24 +536,7 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndPosition] as c_ulong {
-            // This event occurs every time the mouse moves while a file's being dragged
-            // over our window. We emit HoveredFile in response; while the macOS backend
-            // does that upon a drag entering, XDND doesn't have access to the actual drop
-            // data until this event. For parity with other platforms, we only emit
-            // `HoveredFile` the first time, though if winit's API is later extended to
-            // supply position updates with `HoveredFile` or another event, implementing
-            // that here would be trivial.
-
             let source_window = xev.data.get_long(0) as xproto::Window;
-
-            // Equivalent to `(x << shift) | y`
-            // where `shift = mem::size_of::<c_short>() * 8`
-            // Note that coordinates are in "desktop space", not "window space"
-            // (in X11 parlance, they're root window coordinates)
-            // let packed_coordinates = xev.data.get_long(2);
-            // let shift = mem::size_of::<libc::c_short>() * 8;
-            // let x = packed_coordinates >> shift;
-            // let y = packed_coordinates & !(x << shift);
 
             // By our own state flow, `version` should never be `None` at this point.
             let version = self.dnd.version.unwrap_or(5);
@@ -578,6 +561,25 @@ impl EventProcessor {
             }
 
             self.dnd.source_window = Some(source_window);
+            // XDND packs root-window coordinates into two signed 16-bit fields.
+            let packed = xev.data.get_long(2) as u32;
+            let root_x = (packed >> 16) as i16;
+            let root_y = packed as i16;
+            if let Some(client) = wt
+                .xconn
+                .xcb_connection()
+                .translate_coordinates(wt.root, window, root_x, root_y)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .filter(|client| client.same_screen)
+            {
+                let position =
+                    PhysicalPosition::new(f64::from(client.dst_x), f64::from(client.dst_y));
+                callback(&self.target, Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::HoveredFileMoved(position),
+                });
+            }
             if self.dnd.result.is_none() {
                 let time = if version >= 1 {
                     xev.data.get_long(3) as xproto::Timestamp
@@ -604,6 +606,7 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
+            let mut delivered = false;
             let (source_window, state) = if let Some(source_window) = self.dnd.source_window {
                 if let Some(Ok(ref path_list)) = self.dnd.result {
                     for path in path_list {
@@ -612,6 +615,7 @@ impl EventProcessor {
                             event: WindowEvent::DroppedFile(path.clone()),
                         };
                         callback(&self.target, event);
+                        delivered = true;
                     }
                 }
                 (source_window, DndState::Accepted)
@@ -622,6 +626,12 @@ impl EventProcessor {
                 (source_window, DndState::Rejected)
             };
 
+            if !delivered {
+                callback(&self.target, Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::HoveredFileCancelled,
+                });
+            }
             unsafe {
                 self.dnd
                     .send_finished(window, source_window, state)
