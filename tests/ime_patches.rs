@@ -923,3 +923,45 @@ fn macos_view_has_no_input_context_while_ime_is_not_allowed() {
         "the view's own code asks for the context it hides from AppKit"
     );
 }
+
+#[test]
+fn macos_korean_retry_discards_the_first_attempt_before_replay() {
+    let view = source("macos/view.rs");
+    let key_down = view_method(&view, "fn key_down(");
+    let retry = section(key_down, "if retry {", "self.interpretKeyEvents(");
+    assert!(retry.contains("restore_before_retry"), "raw jamo survives into replay");
+}
+
+#[test]
+fn macos_korean_retry_preserves_the_previous_syllable() {
+    let mut startup = ime_startup::ImeStartup::default();
+    let mut doc = ime_document::ImeDocument::default();
+    let prefix = "설".repeat(256);
+    doc.insert(&prefix);
+    let serial = startup.begin("com.apple.inputmethod.Korean.2SetKorean", "ㅎ", true);
+    assert!(startup.armed());
+    let original = doc.clone();
+    startup.insert("ㅎ");
+    doc.insert("ㅎ");
+    let mut deferred = String::from("ㅎ");
+    assert!(startup.finish(serial, true));
+    doc.restore_before_retry(original, &mut deferred);
+    assert!(deferred.is_empty());
+    assert_eq!(doc.caret(), 256);
+    assert_eq!(doc.substring((0, 256)).unwrap().0, prefix);
+
+    // A replacement from the replay must address only the new jamo.
+    doc.insert("ㅎ");
+    assert_eq!(doc.replace(Some((256, 1))).unwrap().before_bytes, "ㅎ".len());
+    doc.insert("하");
+    assert_eq!(doc.substring((255, 2)).unwrap().0, "설하");
+}
+
+#[test]
+fn macos_repeated_jamo_replacement_does_not_consume_the_next_key_text() {
+    let view = source("macos/view.rs");
+    let insert = view_method(&view, "fn insert_text(");
+    let key_text = section(insert, "PlainInsert::KeyText => {", "PlainInsert::Commit if");
+    assert!(!key_text.contains("self.queue_commit(String::new(), delete);"));
+    assert!(key_text.contains("self.queue_commit(replacement, Some(delete));"));
+}

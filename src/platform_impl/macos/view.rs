@@ -540,14 +540,19 @@ declare_class!(
                 match plain_insert(&string, key_characters.as_deref()) {
                     PlainInsert::KeyText => {
                         let delete = self.replaced(replacement_range);
-                        // The deletion goes before the key's `KeyboardInput`, which `keyDown:`
-                        // sends after this returns.
-                        if delete.is_some() && self.ivars().ime_allowed.get() {
-                            self.notify_ime_enabled();
-                            self.queue_commit(String::new(), delete);
-                        }
                         self.ivars().ime_document.borrow_mut().insert(&string);
-                        if self.ivars().in_key_down.get() {
+                        // Apple Korean can replace the previous ㅋ with ㅋ, then insert a
+                        // second ㅋ in this keyDown. One KeyboardInput cannot carry both.
+                        // Deliver the replacement with its deletion and leave the next
+                        // insert to the existing deferred-text path.
+                        if let Some(delete) = delete.filter(|_| self.ivars().ime_allowed.get()) {
+                            self.notify_ime_enabled();
+                            if self.ivars().in_key_down.get() {
+                                self.ivars().committed_in_key_down.set(true);
+                            }
+                            let replacement = self.after_deferred_key_text(string);
+                            self.queue_commit(replacement, Some(delete));
+                        } else if self.ivars().in_key_down.get() {
                             self.ivars().deferred_key_text.borrow_mut().push_str(&string);
                         }
                     },
@@ -649,6 +654,14 @@ declare_class!(
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
                 self.ivars().in_key_down.set(true);
                 self.ivars().key_interpreted.set(false);
+                // Only the first eligible Korean key can be replayed. Preserve the bounded
+                // history too: inserting the fallback can evict its oldest character.
+                let before_retry = self
+                    .ivars()
+                    .ime_startup
+                    .borrow()
+                    .armed()
+                    .then(|| self.ivars().ime_document.borrow().clone());
                 let outer_key = self.ivars().key_characters.replace(Some(characters));
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
 
@@ -660,6 +673,12 @@ declare_class!(
                     && self.ime_retry_has_focus();
                 let retry = self.ivars().ime_startup.borrow_mut().finish(serial, same_context);
                 if retry {
+                    if let Some(original) = before_retry {
+                        self.ivars().ime_document.borrow_mut().restore_before_retry(
+                            original,
+                            &mut self.ivars().deferred_key_text.borrow_mut(),
+                        );
+                    }
                     unsafe { self.interpretKeyEvents(&events_for_nsview) };
                 }
                 self.ivars().key_characters.replace(outer_key);

@@ -34,6 +34,10 @@ impl ImeStartup {
         self.serial
     }
 
+    pub fn armed(&self) -> bool {
+        self.batch.is_some()
+    }
+
     pub fn insert(&mut self, text: &str) {
         if let Some(batch) = &mut self.batch {
             let mut chars = text.chars();

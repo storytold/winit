@@ -15,7 +15,7 @@ use super::ImeDeleteSurrounding;
 /// Text kept for replacements, in characters.
 const KEPT_CHARS: usize = 256;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct ImeDocument {
     /// The text inserted since the last reset; the caret is at its end.
     typed: String,
@@ -27,6 +27,13 @@ impl ImeDocument {
     /// The caret's offset, which is also where marked text starts.
     pub fn caret(&self) -> usize {
         self.start + utf16_len(&self.typed)
+    }
+
+    /// The first interpretation stored a raw jamo both here and in the text waiting for
+    /// KeyboardInput. Neither has reached the app. Replay must start with neither copy.
+    pub fn restore_before_retry(&mut self, original: Self, deferred: &mut String) {
+        *self = original;
+        deferred.clear();
     }
 
     /// Forget the text: the caret may have moved.

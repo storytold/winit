@@ -113,3 +113,5 @@ changelog entry.
 - On X11, a window created hidden, or hidden and shown again, gets its window level when it is shown.
   Window managers ignore a level requested while the window is hidden, so a window created hidden with
   `WindowLevel::AlwaysOnTop` stayed among the ordinary windows.
+- On macOS, retrying the first Apple Korean key no longer carries the raw jamo from the
+  first attempt into the replay or shifts the next replacement range.
