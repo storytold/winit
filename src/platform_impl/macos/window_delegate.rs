@@ -200,12 +200,23 @@ fn maximize_action(
     }
 }
 
-/// Returns whether a fullscreen change must wait for a pending or running native transition.
-fn fullscreen_change_must_wait(
+/// Returns whether a native transition waits to start or runs.
+fn native_transition_pending(
     in_fullscreen_transition: bool,
     toggle: &FullscreenToggleState,
 ) -> bool {
     in_fullscreen_transition || toggle.is_waiting()
+}
+
+/// Returns whether a fullscreen change must wait: for a pending or running native transition, or
+/// for the change that waited for one (`change_waits`), which is made shortly after the
+/// transition ends (`schedule_waiting_fullscreen_change`). The later change then replaces it.
+fn fullscreen_change_must_wait(
+    in_fullscreen_transition: bool,
+    toggle: &FullscreenToggleState,
+    change_waits: bool,
+) -> bool {
+    change_waits || native_transition_pending(in_fullscreen_transition, toggle)
 }
 
 /// Whether `set_maximized` records the state for `restore_state_from_fullscreen` instead of
@@ -218,7 +229,7 @@ fn fullscreen_pending(
     in_fullscreen_transition: bool,
     toggle: &FullscreenToggleState,
 ) -> bool {
-    fullscreen_recorded || fullscreen_change_must_wait(in_fullscreen_transition, toggle)
+    fullscreen_recorded || native_transition_pending(in_fullscreen_transition, toggle)
 }
 
 /// Where a toggle whose transition didn't start in time left the window.
@@ -625,9 +636,7 @@ declare_class!(
             self.finish_fullscreen_toggle();
             self.ivars().initial_fullscreen.set(false);
             self.ivars().in_fullscreen_transition.set(false);
-            if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
-                self.set_fullscreen(target_fullscreen);
-            }
+            self.schedule_waiting_fullscreen_change();
         }
 
         /// Invoked when exited fullscreen
@@ -638,9 +647,7 @@ declare_class!(
             self.finish_fullscreen_toggle();
             self.restore_state_from_fullscreen();
             self.ivars().in_fullscreen_transition.set(false);
-            if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
-                self.set_fullscreen(target_fullscreen);
-            }
+            self.schedule_waiting_fullscreen_change();
         }
 
         /// Invoked when fail to enter fullscreen
@@ -695,9 +702,7 @@ declare_class!(
             if self.ivars().fullscreen.borrow().is_none() {
                 self.keep_fullscreen_after_failed_exit(toggle.and_then(|toggle| toggle.previous));
             }
-            if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
-                self.set_fullscreen(target_fullscreen);
-            }
+            self.schedule_waiting_fullscreen_change();
         }
 
         // Invoked when the occlusion state of the window changes
@@ -819,6 +824,25 @@ declare_class!(
                 },
             }
             if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
+                self.set_fullscreen(target_fullscreen);
+            }
+        }
+
+        /// Sent on the run loop's next turn after a transition ended or failed, to make the change
+        /// waiting in `target_fullscreen`.
+        #[method(winitMakeWaitingFullscreenChange:)]
+        fn make_waiting_fullscreen_change(&self, _: Option<&AnyObject>) {
+            trace_scope!("winitMakeWaitingFullscreenChange:");
+            // A transition that `set_fullscreen` didn't ask for (the window's fullscreen button)
+            // can start before this. The change is then scheduled again when that one ends.
+            let ivars = self.ivars();
+            if native_transition_pending(
+                ivars.in_fullscreen_transition.get(),
+                &ivars.fullscreen_toggle,
+            ) {
+                return;
+            }
+            if let Some(target_fullscreen) = ivars.target_fullscreen.take() {
                 self.set_fullscreen(target_fullscreen);
             }
         }
@@ -1686,8 +1710,8 @@ impl WindowDelegate {
     }
 
     /// Abandons a failed fullscreen entry, a toggle whose transition didn't start, or a scheduled
-    /// initial retry. Undoes the entry, restores the window's state, stops retrying, and makes the
-    /// change waiting in `target_fullscreen`, if any.
+    /// initial retry. Undoes the entry, restores the window's state, stops retrying, and schedules
+    /// the change waiting in `target_fullscreen`, if any.
     fn abandon_fullscreen_enter(
         &self,
         presentation_options: Option<NSApplicationPresentationOptions>,
@@ -1695,9 +1719,7 @@ impl WindowDelegate {
         self.undo_fullscreen_enter(presentation_options);
         self.restore_state_from_fullscreen();
         self.ivars().initial_fullscreen.set(false);
-        if let Some(target_fullscreen) = self.ivars().target_fullscreen.take() {
-            self.set_fullscreen(target_fullscreen);
-        }
+        self.schedule_waiting_fullscreen_change();
     }
 
     /// Records the fullscreen state the window stays in when a transition out of fullscreen
@@ -1729,6 +1751,16 @@ impl WindowDelegate {
                 | NSApplicationPresentationOptions::NSApplicationPresentationAutoHideMenuBar,
         );
         app.setPresentationOptions(presentation_options);
+    }
+
+    /// Schedules the change waiting in `target_fullscreen`, if any, for the run loop's next turn.
+    /// It isn't made right away because AppKit drops a `toggleFullScreen:` sent while it delivers
+    /// `windowDidEnterFullScreen:`, though the transition has ended by then.
+    fn schedule_waiting_fullscreen_change(&self) {
+        if self.ivars().target_fullscreen.borrow().is_some() {
+            let make_change = sel!(winitMakeWaitingFullscreenChange:);
+            unsafe { self.performSelector_withObject_afterDelay(make_change, None, 0.0) };
+        }
     }
 
     fn cancel_fullscreen_toggle_timeout(&self) {
@@ -1846,9 +1878,11 @@ impl WindowDelegate {
             return;
         }
         let ivars = self.ivars();
+        let change_waits = ivars.target_fullscreen.borrow().is_some();
         if fullscreen_change_must_wait(
             ivars.in_fullscreen_transition.get(),
             &ivars.fullscreen_toggle,
+            change_waits,
         ) {
             // We can't set fullscreen here: AppKit drops a `toggleFullScreen:` sent before the
             // transition an earlier one asked for has ended.
@@ -2310,12 +2344,13 @@ impl WindowExtMacOS for WindowDelegate {
         let is_native_fullscreen = ivars.fullscreen.borrow().is_some();
         let is_simple_fullscreen = ivars.is_simple_fullscreen.get();
 
-        // Do nothing if native fullscreen is active, or a native transition is waiting to start
-        // or running.
+        // Do nothing if native fullscreen is active, a native transition is waiting to start or
+        // running, or a native fullscreen change waits to be made.
         if is_native_fullscreen
             || fullscreen_change_must_wait(
                 ivars.in_fullscreen_transition.get(),
                 &ivars.fullscreen_toggle,
+                ivars.target_fullscreen.borrow().is_some(),
             )
             || (fullscreen && is_simple_fullscreen)
             || (!fullscreen && !is_simple_fullscreen)
@@ -2759,21 +2794,34 @@ mod tests {
         let sent = Cell::new(false);
         state.send(toggle(None), || (), || sent.set(true));
         assert!(sent.get());
-        assert!(fullscreen_change_must_wait(false, &state));
+        assert!(fullscreen_change_must_wait(false, &state, false));
 
         assert!(state.start());
-        assert!(fullscreen_change_must_wait(true, &state));
+        assert!(fullscreen_change_must_wait(true, &state, false));
 
         assert!(state.finish().is_some());
-        assert!(!fullscreen_change_must_wait(false, &state));
+        assert!(!fullscreen_change_must_wait(false, &state, false));
 
         state.send(toggle(None), || (), || ());
         assert!(state.time_out().is_some());
-        assert!(!fullscreen_change_must_wait(false, &state));
+        assert!(!fullscreen_change_must_wait(false, &state, false));
 
         let retry_scheduled = Cell::new(false);
         state.send(toggle(None), || retry_scheduled.set(true), || ());
         assert!(retry_scheduled.get());
-        assert!(fullscreen_change_must_wait(false, &state));
+        assert!(fullscreen_change_must_wait(false, &state, false));
+    }
+
+    #[test]
+    fn fullscreen_changes_wait_for_an_earlier_change_that_still_waits() {
+        // The transition has ended, and the change that waited for it is made on the run loop's
+        // next turn. A change asked for before that must replace it, not run ahead of it.
+        let state = FullscreenToggleState::default();
+        assert!(!native_transition_pending(false, &state));
+        assert!(fullscreen_change_must_wait(false, &state, true));
+        assert!(!fullscreen_change_must_wait(false, &state, false));
+        // `set_maximized` zooms a windowed window then: `set_fullscreen` records the zoom again
+        // when the change is made.
+        assert!(!fullscreen_pending(false, false, &state));
     }
 }

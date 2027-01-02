@@ -109,6 +109,10 @@ changelog entry.
   the callback has been pending for a second on a window that had input, focus or a configure
   since, `RedrawRequested` goes ahead without it. A window that is hidden or suspended keeps
   waiting.
+- On macOS, a fullscreen change asked for while the window enters fullscreen is made when the
+  transition ends instead of being dropped. AppKit ignores a `toggleFullScreen:` sent from
+  `windowDidEnterFullScreen:`, so a window told to leave fullscreen right after entering it stayed
+  fullscreen. The change is now made on the run loop's next turn.
 - On macOS, `KeyEvent::text` of the Space key is the character the keyboard layout gives, e.g. a
   zero-width non-joiner for Shift+Space on the Persian layout or a no-break space for Option+Space,
   instead of always a space. The logical key stays `NamedKey::Space`.
