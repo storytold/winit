@@ -26,9 +26,10 @@
 //!
 //! [reopen]: https://developer.apple.com/documentation/appkit/nsapplicationdelegate/1428638-applicationshouldhandlereopen?language=objc
 //!
-//! Instead, Winit guarantees that it will not register an application delegate, so the solution is
-//! to register your own application delegate, as outlined in the following example (see
-//! `objc2-app-kit` for more detailed information).
+//! This backend installs its own application delegate when building the event loop. For document
+//! opens, use [`EventLoopBuilderExtMacOS::with_open_document_handler`]. The upstream example
+//! below illustrates an Objective-C delegate; replacing this backend's delegate disables its
+//! lifecycle callbacks.
 #![cfg_attr(target_os = "macos", doc = "```")]
 #![cfg_attr(not(target_os = "macos"), doc = "```ignore")]
 //! use objc2::rc::Retained;
@@ -83,6 +84,7 @@
 //! ```
 
 use std::os::raw::c_void;
+use std::path::PathBuf;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -91,6 +93,7 @@ use crate::event::KeyEvent;
 use crate::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use crate::keyboard::Key;
 use crate::monitor::MonitorHandle;
+pub use crate::platform_impl::OpenDocumentError;
 use crate::window::{Window, WindowAttributes};
 
 /// Additional methods on [`Window`] that are specific to MacOS.
@@ -479,9 +482,32 @@ pub trait EventLoopBuilderExtMacOS {
     /// This also applies to system logout/shutdown requests; applications must finish or
     /// cancel their own confirmation flow. Force Quit cannot be intercepted.
     fn with_close_requested_on_terminate(&mut self, enable: bool) -> &mut Self;
+
+    /// Receive local documents opened through AppKit's `application:openURLs:` (macOS 10.13+).
+    ///
+    /// Disabled by default. Declare the app's document types in its Info.plist. The callback runs
+    /// on the main thread in delivery order, possibly before the first window exists. Capture a
+    /// bounded inbox before building the event loop, enqueue promptly and wake your UI when ready.
+    /// Avoid running a nested event loop in the callback.
+    ///
+    /// Up to 64 URLs per delivery are inspected. A single trailing error counts any skipped URLs.
+    /// The encoded URL limit is 16 KiB and the native path limit is 4096 bytes. Files need not
+    /// exist when delivered. Calling this method again replaces the handler on this builder.
+    fn with_open_document_handler<F>(&mut self, handler: F) -> &mut Self
+    where
+        F: Fn(Result<PathBuf, OpenDocumentError>) + Send + Sync + 'static;
 }
 
 impl<T> EventLoopBuilderExtMacOS for EventLoopBuilder<T> {
+    #[inline]
+    fn with_open_document_handler<F>(&mut self, handler: F) -> &mut Self
+    where
+        F: Fn(Result<PathBuf, OpenDocumentError>) + Send + Sync + 'static,
+    {
+        self.platform_specific.open_document_handler = Some(Box::new(handler));
+        self
+    }
+
     #[inline]
     fn with_activation_policy(&mut self, activation_policy: ActivationPolicy) -> &mut Self {
         self.platform_specific.activation_policy = Some(activation_policy);
