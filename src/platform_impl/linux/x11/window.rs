@@ -843,8 +843,12 @@ impl UnownedWindow {
                         .expect("failed to set video mode");
                 }
 
-                let window_position = self.outer_position_physical();
-                self.shared_state_lock().restore_position = Some(window_position);
+                // The window manager puts a maximized window back by itself. Moving it as well asks
+                // for a position with the size of the monitor, which Mutter and Muffin take for a
+                // legacy application going fullscreen, so the window would never leave it.
+                let restore_position =
+                    (!self.is_maximized()).then(|| self.outer_position_physical());
+                self.shared_state_lock().restore_position = restore_position;
                 let monitor_origin: (i32, i32) = monitor.position().into();
                 self.set_position_inner(monitor_origin.0, monitor_origin.1)
                     .expect_then_ignore_error("Failed to set window position");
@@ -2214,5 +2218,40 @@ mod tests {
             [Seen::Map(id), Seen::Request(id, remove, above), Seen::Request(id, remove, below)],
             "a level changed while the window was hidden is not requested after the map"
         );
+
+        // Leaving fullscreen moves a window back, except a maximized one: the window manager
+        // restores that one, and may take the move for a request to go fullscreen again. Here, as
+        // the process's only event loop is in use above.
+        let window = plain;
+        // The event loop does not run to see the window become visible.
+        window.shared_state_lock().visibility = Visibility::Yes;
+        let round_trip = |states: &[xproto::Atom]| {
+            let atom_type = xproto::Atom::from(xproto::AtomEnum::ATOM);
+            window
+                .xconn
+                .change_property(
+                    window.xwindow,
+                    state,
+                    atom_type,
+                    xproto::PropMode::REPLACE,
+                    states,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            window.set_outer_position(PhysicalPosition::new(30, 20).into());
+            let before = window.outer_position_physical();
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            let fullscreen = window.outer_position_physical();
+            assert_ne!(before, fullscreen, "not moved to the monitor's origin");
+            window.set_fullscreen(None);
+            (before, fullscreen, window.outer_position_physical())
+        };
+
+        let (before, _, after) = round_trip(&[]);
+        assert_eq!(after, before, "a normal window is not back where it was");
+        let maximized = [atoms[_NET_WM_STATE_MAXIMIZED_HORZ], atoms[_NET_WM_STATE_MAXIMIZED_VERT]];
+        let (_, fullscreen, after) = round_trip(&maximized);
+        assert_eq!(after, fullscreen, "a maximized window is moved");
     }
 }
