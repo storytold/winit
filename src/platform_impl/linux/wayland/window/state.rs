@@ -1,5 +1,6 @@
 //! The state of the window, which is shared with the event-loop.
 
+use std::mem;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -246,6 +247,18 @@ pub struct WindowState {
     /// Whether we should decorate the frame.
     decorate: bool,
 
+    /// The shadow band, in logical pixels, the application draws around its own frame
+    /// (`WindowExtWayland::set_client_inset`). Applies only while the window floats without
+    /// decorations; see [`Self::client_inset`].
+    client_inset: u32,
+
+    /// The shadow band the size limits the compositor has were sent for.
+    size_limits_band: u32,
+
+    /// Where the window's edge was on its surface when the pointers and touch points on the window
+    /// were last moved with it; see [`Self::take_window_origin_move`].
+    followed_origin: LogicalPosition<f64>,
+
     /// Min size.
     min_inner_size: LogicalSize<u32>,
     max_inner_size: Option<LogicalSize<u32>>,
@@ -326,6 +339,9 @@ impl WindowState {
             selected_cursor: Default::default(),
             cursor_visible: true,
             decorate: true,
+            client_inset: 0,
+            size_limits_band: 0,
+            followed_origin: LogicalPosition::default(),
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
@@ -474,6 +490,10 @@ impl WindowState {
 
         let stateless = Self::is_stateless(&configure);
 
+        // The compositor sizes the window geometry, inside the shadow band; the surface has the
+        // band around it.
+        let band = self.inset_for(&configure);
+
         let (mut new_size, constrain) = if let Some(frame) = self.frame.as_mut() {
             // Configure the window states.
             frame.update_state(configure.state);
@@ -483,14 +503,16 @@ impl WindowState {
                     let (width, height) = frame.subtract_borders(width, height);
                     let width = width.map(|w| w.get()).unwrap_or(1);
                     let height = height.map(|h| h.get()).unwrap_or(1);
-                    ((width, height).into(), false)
+                    (with_band((width, height).into(), band), false)
                 },
                 (..) if stateless => (self.stateless_size, true),
                 _ => (self.size, true),
             }
         } else {
             match configure.new_size {
-                (Some(width), Some(height)) => ((width.get(), height.get()).into(), false),
+                (Some(width), Some(height)) => {
+                    (with_band((width.get(), height.get()).into(), band), false)
+                },
                 _ if stateless => (self.stateless_size, true),
                 _ => (self.size, true),
             }
@@ -558,6 +580,7 @@ impl WindowState {
 
         // NOTE: Set the configure before doing a resize, since we query it during it.
         self.last_configure = Some(configure);
+        self.follow_band_with_size_limits();
 
         if state_change_requires_resize || new_size != self.inner_size() {
             self.resize(new_size);
@@ -577,7 +600,7 @@ impl WindowState {
             None => (None, None),
         };
 
-        if let Some(frame) = self.frame.as_ref() {
+        let bounds = if let Some(frame) = self.frame.as_ref() {
             let (width, height) = frame.subtract_borders(
                 configure_bounds.0.unwrap_or(NonZeroU32::new(1).unwrap()),
                 configure_bounds.1.unwrap_or(NonZeroU32::new(1).unwrap()),
@@ -585,7 +608,66 @@ impl WindowState {
             (configure_bounds.0.and(width), configure_bounds.1.and(height))
         } else {
             configure_bounds
+        };
+        // The bounds are for the window geometry, inside the shadow band. The band is 0 while
+        // winit's frame shows, and a hidden frame takes nothing off.
+        bounds_with_band(bounds, self.inset_for(configure))
+    }
+
+    /// The shadow band in effect, in logical pixels: the requested band while the window
+    /// floats without decorations, winit's or the compositor's, otherwise 0.
+    pub fn client_inset(&self) -> u32 {
+        match self.last_configure.as_ref() {
+            Some(configure) => self.inset_for(configure),
+            None if self.shows_frame() => 0,
+            None => self.client_inset,
         }
+    }
+
+    /// Where the window's visible edge begins on its surface: inside the shadow band in effect.
+    pub fn window_origin(&self) -> LogicalPosition<f64> {
+        let (origin, _) = inset_geometry((0, 0), self.size, self.client_inset());
+        LogicalPosition::<i32>::from(origin).cast()
+    }
+
+    /// The move of the window's visible edge inside its surface, from where to where, that the
+    /// pointers and touch points on the window have not followed yet. A configure and the setters
+    /// alike leave it here for `WinitState::follow_window_origins`, which owns those points, and it
+    /// is taken once, so a configure right after a setter moves nothing twice.
+    pub fn take_window_origin_move(
+        &mut self,
+    ) -> Option<(LogicalPosition<f64>, LogicalPosition<f64>)> {
+        let origin = self.window_origin();
+        let previous = mem::replace(&mut self.followed_origin, origin);
+        (previous != origin).then_some((previous, origin))
+    }
+
+    /// Ask for a shadow band of `inset` logical pixels. The surface keeps its size, so the
+    /// window's visible edge moves in by the band.
+    pub fn set_client_inset(&mut self, inset: u32) {
+        if inset == self.client_inset {
+            return;
+        }
+        self.client_inset = inset;
+        self.resize(self.size);
+        self.follow_band_with_size_limits();
+    }
+
+    /// The band for a window in the state `configure` describes. A window the compositor decorates
+    /// has none: its decorations go around the window geometry, which is the whole surface.
+    fn inset_for(&self, configure: &WindowConfigure) -> u32 {
+        let undecorated =
+            configure.decoration_mode == DecorationMode::Client && !self.shows_frame();
+        if has_band(configure.state) && undecorated {
+            self.client_inset
+        } else {
+            0
+        }
+    }
+
+    /// Whether winit's own frame (client-side decorations) is drawn.
+    fn shows_frame(&self) -> bool {
+        self.frame.as_ref().is_some_and(|frame| !frame.is_hidden())
     }
 
     #[inline]
@@ -865,6 +947,7 @@ impl WindowState {
         } else {
             ((0, 0), self.size)
         };
+        let ((x, y), outer_size) = inset_geometry((x, y), outer_size, self.client_inset());
 
         // Reload the hint.
         self.reload_transparency_hint();
@@ -991,7 +1074,7 @@ impl WindowState {
             .unwrap_or(size);
 
         self.min_inner_size = size;
-        self.window.set_min_size(Some(size.into()));
+        self.send_min_size();
     }
 
     /// Set maximum inner window size.
@@ -1004,7 +1087,31 @@ impl WindowState {
         });
 
         self.max_inner_size = size;
-        self.window.set_max_size(size.map(Into::into));
+        self.send_max_size();
+    }
+
+    /// Tells the compositor the minimum and maximum sizes again when the shadow band in effect is
+    /// not the one they were sent for: a configure, the application's band and winit's frame each
+    /// turn it on or off.
+    fn follow_band_with_size_limits(&mut self) {
+        let band = self.client_inset();
+        if band != self.size_limits_band {
+            self.size_limits_band = band;
+            self.send_min_size();
+            self.send_max_size();
+        }
+    }
+
+    /// The minimum size is for the window geometry: without the shadow band in effect.
+    fn send_min_size(&self) {
+        let size = without_band(self.min_inner_size, self.client_inset());
+        self.window.set_min_size(Some(size.into()));
+    }
+
+    /// The maximum size, for the window geometry as the minimum is.
+    fn send_max_size(&self) {
+        let band = self.client_inset();
+        self.window.set_max_size(self.max_inner_size.map(|size| without_band(size, band).into()));
     }
 
     /// Set the CSD theme.
@@ -1165,6 +1272,7 @@ impl WindowState {
             frame.set_hidden(!decorate);
             // Force the resize.
             self.resize(self.size);
+            self.follow_band_with_size_limits();
         }
     }
 
@@ -1684,6 +1792,66 @@ impl From<ResizeDirection> for XdgResizeEdge {
     }
 }
 
+/// The window geometry inside a shadow band `inset` logical pixels wide around a surface at
+/// `location` of `size`. On a side too short for the band on both of its edges, the band shrinks
+/// so the geometry keeps at least one pixel and stays inside the surface.
+fn inset_geometry(
+    location: (i32, i32),
+    size: LogicalSize<u32>,
+    inset: u32,
+) -> ((i32, i32), LogicalSize<u32>) {
+    let fit = |length: u32| inset.min(length.saturating_sub(1) / 2);
+    let (inset_x, inset_y) = (fit(size.width), fit(size.height));
+    let offset = |inset: u32| i32::try_from(inset).unwrap_or(i32::MAX);
+    (
+        (location.0.saturating_add(offset(inset_x)), location.1.saturating_add(offset(inset_y))),
+        // At most `length - 1` is taken off, so nothing underflows.
+        (size.width - 2 * inset_x, size.height - 2 * inset_y).into(),
+    )
+}
+
+/// Whether a window in `state` floats, so it keeps its shadow band: not maximized, not
+/// fullscreen, and tiled on no edge. A window tiled to a half or a quarter of the screen has
+/// some edges tiled and not others, which `WindowConfigure::is_tiled` (all four edges) misses.
+fn has_band(state: XdgWindowState) -> bool {
+    let fills_or_tiles = XdgWindowState::MAXIMIZED
+        | XdgWindowState::FULLSCREEN
+        | XdgWindowState::TILED_LEFT
+        | XdgWindowState::TILED_RIGHT
+        | XdgWindowState::TILED_TOP
+        | XdgWindowState::TILED_BOTTOM;
+    !state.intersects(fills_or_tiles)
+}
+
+/// What a shadow band `band` wide on each side adds to a length: twice the band, saturating.
+fn band_span(band: u32) -> u32 {
+    band.saturating_mul(2)
+}
+
+/// The surface size around a window geometry of `size`: a shadow band `band` wide on each side.
+fn with_band(size: LogicalSize<u32>, band: u32) -> LogicalSize<u32> {
+    let grow = |length: u32| length.saturating_add(band_span(band));
+    (grow(size.width), grow(size.height)).into()
+}
+
+/// The surface bounds around the window geometry `bounds` the compositor suggests: the band added
+/// on each side, as [`with_band`] does for a size. A missing bound stays missing.
+fn bounds_with_band(
+    bounds: (Option<NonZeroU32>, Option<NonZeroU32>),
+    band: u32,
+) -> (Option<NonZeroU32>, Option<NonZeroU32>) {
+    let grow = |bound: Option<NonZeroU32>| bound.map(|b| b.saturating_add(band_span(band)));
+    (grow(bounds.0), grow(bounds.1))
+}
+
+/// The window geometry's size inside a surface of `size` with a shadow band `band` wide on each
+/// side: the inverse of [`with_band`]. A length keeps at least one pixel, and 0 stays 0, as it
+/// means no limit in a minimum or maximum size.
+fn without_band(size: LogicalSize<u32>, band: u32) -> LogicalSize<u32> {
+    let shrink = |length: u32| length.saturating_sub(band_span(band)).max(length.min(1));
+    (shrink(size.width), shrink(size.height)).into()
+}
+
 // NOTE: Rust doesn't allow `From<Option<Theme>>`.
 #[cfg(feature = "sctk-adwaita")]
 fn into_sctk_adwaita_config(theme: Option<Theme>) -> sctk_adwaita::FrameConfig {
@@ -1728,5 +1896,119 @@ mod frame_callback_tests {
         for state in [FrameCallbackState::None, FrameCallbackState::Received] {
             assert!(frame_callback_lost(state, Some(at), true, later).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod client_inset_tests {
+    use super::*;
+
+    /// Whether `geometry` lies inside a surface of `surface` at the origin.
+    fn inside(
+        ((x, y), geometry): ((i32, i32), LogicalSize<u32>),
+        surface: LogicalSize<u32>,
+    ) -> bool {
+        x >= 0
+            && y >= 0
+            && x as u64 + u64::from(geometry.width) <= u64::from(surface.width)
+            && y as u64 + u64::from(geometry.height) <= u64::from(surface.height)
+    }
+
+    #[test]
+    fn the_window_edge_lies_inside_the_band() {
+        let size = LogicalSize::new(800, 600);
+        let ((x, y), inner) = inset_geometry((0, 0), size, 12);
+        assert!(x > 0 && y > 0, "the edge moves in from the surface's corner");
+        assert!(inside(((x, y), inner), size));
+        assert_eq!(size.width - inner.width, 2 * x as u32, "the band comes off both sides");
+    }
+
+    #[test]
+    fn without_a_band_the_geometry_is_the_surface() {
+        let size = LogicalSize::new(800, 600);
+        assert_eq!(inset_geometry((3, 4), size, 0), ((3, 4), size));
+    }
+
+    #[test]
+    fn the_geometry_stays_inside_any_surface_with_at_least_a_pixel() {
+        for width in 1..40 {
+            for inset in [1, 5, 12, 19, 20, u32::MAX] {
+                let size = LogicalSize::new(width, 30);
+                let geometry = inset_geometry((0, 0), size, inset);
+                assert!(
+                    inside(geometry, size),
+                    "{width} wide with a band of {inset}: {geometry:?}"
+                );
+                assert!(geometry.1.width >= 1 && geometry.1.height >= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn configured_sizes_limits_and_the_geometry_agree() {
+        let band = 12;
+        // A size the compositor configures (maximized, tiled or restored) becomes a surface whose
+        // geometry is that size again.
+        for configured in [LogicalSize::new(640, 480), LogicalSize::new(1, 1)] {
+            let surface = with_band(configured, band);
+            assert_eq!(inset_geometry((0, 0), surface, band).1, configured);
+            assert_eq!(without_band(surface, band), configured);
+        }
+        // A size limit is for the geometry: smaller than the surface it limits, by the band.
+        let limit = LogicalSize::new(400, 300);
+        assert!(without_band(limit, band).width < limit.width);
+        assert_eq!(with_band(without_band(limit, band), band), limit);
+        // Without a band, limits and sizes pass through unchanged.
+        assert_eq!(without_band(limit, 0), limit);
+        assert_eq!(with_band(limit, 0), limit);
+    }
+
+    #[test]
+    fn suggested_bounds_get_the_band_as_sizes_do() {
+        let band = 12;
+        let bound = |n: u32| NonZeroU32::new(n);
+        let (width, height) = bounds_with_band((bound(1280), bound(720)), band);
+        // A bound is for the geometry: the surface it allows is the size `with_band` gives.
+        let surface = with_band(LogicalSize::new(1280, 720), band);
+        assert_eq!((width, height), (bound(surface.width), bound(surface.height)));
+        assert_eq!(without_band(surface, band), LogicalSize::new(1280, 720));
+        // A side without a bound stays without one, and no band leaves the bounds as they are.
+        assert_eq!(bounds_with_band((bound(1280), None), band).1, None);
+        assert_eq!(bounds_with_band((bound(1280), bound(720)), 0), (bound(1280), bound(720)));
+    }
+
+    #[test]
+    fn bounds_arithmetic_does_not_overflow() {
+        let bound = |n: u32| NonZeroU32::new(n);
+        for band in [u32::MAX / 2, u32::MAX / 2 + 1, u32::MAX] {
+            let (width, height) = bounds_with_band((bound(1), bound(u32::MAX)), band);
+            assert_eq!((width, height), (bound(u32::MAX), bound(u32::MAX)), "a band of {band}");
+        }
+    }
+
+    #[test]
+    fn a_window_tiled_on_any_edge_has_no_band() {
+        use XdgWindowState as S;
+        let tiled = [
+            ("left half", S::TILED_LEFT | S::TILED_TOP | S::TILED_BOTTOM),
+            ("right half", S::TILED_RIGHT | S::TILED_TOP | S::TILED_BOTTOM),
+            ("top-left quarter", S::TILED_LEFT | S::TILED_TOP),
+            ("one edge", S::TILED_BOTTOM),
+            ("all four edges", S::TILED),
+            ("maximized", S::MAXIMIZED),
+            ("fullscreen", S::FULLSCREEN),
+        ];
+        for (name, state) in tiled {
+            assert!(!has_band(state | S::ACTIVATED), "{name}: no band");
+        }
+        assert!(has_band(S::empty()), "floating: the band");
+        assert!(has_band(S::ACTIVATED | S::RESIZING), "floating while focused or resized");
+    }
+
+    #[test]
+    fn band_arithmetic_does_not_overflow() {
+        let huge = LogicalSize::new(u32::MAX, u32::MAX);
+        assert_eq!(with_band(huge, u32::MAX), huge);
+        assert_eq!(without_band(LogicalSize::new(3, 3), u32::MAX), LogicalSize::new(1, 1));
     }
 }

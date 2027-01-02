@@ -46,6 +46,8 @@ impl PointerHandler for WinitState {
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
+        self.follow_window_origins();
+
         let seat = pointer.winit_data().seat();
         let seat_state = match self.seats.get(&seat.id()) {
             Some(seat_state) => seat_state,
@@ -154,7 +156,10 @@ impl PointerHandler for WinitState {
                     window.pointer_entered(Arc::downgrade(themed_pointer));
 
                     // Set the currently focused surface.
-                    pointer.winit_data().inner.lock().unwrap().surface = Some(window_id);
+                    let mut inner = pointer.winit_data().inner.lock().unwrap();
+                    inner.surface = Some(window_id);
+                    inner.position.moved(event.position.into());
+                    drop(inner);
 
                     self.events_sink.push_window_event(
                         WindowEvent::CursorMoved { device_id, position },
@@ -165,12 +170,22 @@ impl PointerHandler for WinitState {
                     window.pointer_left(Arc::downgrade(themed_pointer));
 
                     // Remove the active surface.
-                    pointer.winit_data().inner.lock().unwrap().surface = None;
+                    let mut inner = pointer.winit_data().inner.lock().unwrap();
+                    inner.surface = None;
+                    inner.position.left();
+                    drop(inner);
 
                     self.events_sink
                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
                 },
                 PointerEventKind::Motion { .. } => {
+                    pointer
+                        .winit_data()
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .position
+                        .moved(event.position.into());
                     self.events_sink.push_window_event(
                         WindowEvent::CursorMoved { device_id, position },
                         window_id,
@@ -324,6 +339,16 @@ impl WinitPointerData {
         self.inner.lock().unwrap().surface
     }
 
+    /// The window's edge moved inside its surface from `previous` to `current`: the pointer's
+    /// position on the surface now, or `None` when it did not change or the pointer is elsewhere.
+    pub fn window_origin_moved(
+        &self,
+        previous: LogicalPosition<f64>,
+        current: LogicalPosition<f64>,
+    ) -> Option<LogicalPosition<f64>> {
+        self.inner.lock().unwrap().position.window_origin_moved(previous, current)
+    }
+
     /// Last button serial.
     pub fn latest_button_serial(&self) -> u32 {
         self.sctk_data.latest_button_serial().unwrap_or_default()
@@ -374,8 +399,58 @@ pub struct WinitPointerDataInner {
     /// Currently focused window.
     surface: Option<WindowId>,
 
+    /// Where the pointer is on the surface of the focused window.
+    position: SurfacePosition,
+
     /// Current axis phase.
     phase: TouchPhase,
+}
+
+/// Where a pointer last was on the surface of a window, in logical pixels.
+///
+/// The compositor tells the position when the pointer moves on the screen, and not always when the
+/// surface moves under a resting pointer. The window's edge lies inside its surface by the shadow
+/// band (`WindowExtWayland::set_client_inset`), so when the band comes or goes (the window is
+/// restored, maximized, tiled or fullscreen) everything in the window moves on the surface, and the
+/// position has to follow for the next click to land where the pointer is. Positions are kept
+/// absolute, so one the compositor does send replaces the moved one.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SurfacePosition(Option<LogicalPosition<f64>>);
+
+impl SurfacePosition {
+    /// The compositor told a position.
+    pub fn moved(&mut self, position: LogicalPosition<f64>) {
+        self.0 = Some(position);
+    }
+
+    /// The pointer left the surface.
+    pub fn left(&mut self) {
+        self.0 = None;
+    }
+
+    /// The window's edge moved inside the surface from `previous` to `current`: the position now,
+    /// or `None` when it did not change or there is none.
+    pub fn window_origin_moved(
+        &mut self,
+        previous: LogicalPosition<f64>,
+        current: LogicalPosition<f64>,
+    ) -> Option<LogicalPosition<f64>> {
+        if previous == current {
+            return None;
+        }
+        self.0 = self.0.map(|position| with_window_origin(position, previous, current));
+        self.0
+    }
+}
+
+/// `position` on a surface once the window's edge inside that surface moved from `previous` to
+/// `current`.
+pub fn with_window_origin(
+    position: LogicalPosition<f64>,
+    previous: LogicalPosition<f64>,
+    current: LogicalPosition<f64>,
+) -> LogicalPosition<f64> {
+    LogicalPosition::new(position.x + current.x - previous.x, position.y + current.y - previous.y)
 }
 
 impl Drop for WinitPointerDataInner {
@@ -394,6 +469,7 @@ impl Default for WinitPointerDataInner {
     fn default() -> Self {
         Self {
             surface: None,
+            position: SurfacePosition::default(),
             locked_pointer: None,
             confined_pointer: None,
             latest_button_serial: 0,
@@ -523,3 +599,62 @@ delegate_dispatch!(WinitState: [ WpCursorShapeDeviceV1: GlobalData] => SeatState
 delegate_dispatch!(WinitState: [ZwpPointerConstraintsV1: GlobalData] => PointerConstraintsState);
 delegate_dispatch!(WinitState: [ZwpLockedPointerV1: GlobalData] => PointerConstraintsState);
 delegate_dispatch!(WinitState: [ZwpConfinedPointerV1: GlobalData] => PointerConstraintsState);
+
+#[cfg(test)]
+mod surface_position_tests {
+    use super::SurfacePosition;
+    use crate::dpi::{LogicalPosition, PhysicalPosition};
+
+    /// The window's edge on its surface with a shadow band `band` wide.
+    fn origin(band: f64) -> LogicalPosition<f64> {
+        (band, band).into()
+    }
+
+    // As KWin sends it for a double-click on the title bar that maximizes: a motion, the
+    // configure that takes the band off, and then buttons with no motion or enter before them.
+    #[test]
+    fn a_resting_pointer_follows_the_window_when_the_band_goes_and_comes_back() {
+        let mut position = SurfacePosition::default();
+        position.moved((476., 46.).into());
+        let maximized = position.window_origin_moved(origin(26.), origin(0.));
+        assert_eq!(maximized, Some((450., 20.).into()), "still 20 below the window's top edge");
+        let restored = position.window_origin_moved(origin(0.), origin(26.));
+        assert_eq!(restored, Some((476., 46.).into()), "and back where it was");
+    }
+
+    #[test]
+    fn a_position_from_the_compositor_replaces_the_moved_one() {
+        let mut position = SurfacePosition::default();
+        position.moved((476., 46.).into());
+        position.window_origin_moved(origin(26.), origin(0.));
+        // A compositor that does send the pointer's place on the maximized window.
+        position.moved((800., 20.).into());
+        let restored = position.window_origin_moved(origin(0.), origin(26.));
+        assert_eq!(
+            restored,
+            Some((826., 46.).into()),
+            "moved once, from the compositor's position"
+        );
+    }
+
+    #[test]
+    fn nothing_moves_without_a_pointer_or_a_change() {
+        let mut position = SurfacePosition::default();
+        assert_eq!(position.window_origin_moved(origin(26.), origin(0.)), None, "never entered");
+        position.moved((476., 46.).into());
+        assert_eq!(position.window_origin_moved(origin(26.), origin(26.)), None, "same band");
+        position.left();
+        assert_eq!(position.window_origin_moved(origin(26.), origin(0.)), None, "left the window");
+    }
+
+    #[test]
+    fn the_move_is_in_logical_pixels() {
+        let mut position = SurfacePosition::default();
+        position.moved((476., 46.).into());
+        let maximized = position.window_origin_moved(origin(26.), origin(0.)).unwrap();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let reported: PhysicalPosition<f64> = maximized.to_physical(scale);
+            assert_eq!(reported, PhysicalPosition::new(450. * scale, 20. * scale));
+        }
+    }
+}

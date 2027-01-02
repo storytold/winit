@@ -461,6 +461,9 @@ impl<T: 'static> EventLoop<T> {
         // a `Disabled` overtake a `Commit` the compositor had already accepted. The merge takes
         // only the window sink's mutex, releases it and the state borrow before callbacks run.
         self.with_state(|state| {
+            // The application may have changed a window's shadow band since the last turn.
+            state.follow_window_origins();
+
             let mut window_events = state.window_events_sink.lock().unwrap();
             buffer_sink.append_ordered(&mut window_events);
             buffer_sink.append_ordered(&mut state.events_sink);

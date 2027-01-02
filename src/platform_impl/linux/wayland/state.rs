@@ -374,6 +374,9 @@ impl WindowHandler for WinitState {
             .unwrap()
             .configure(configure, &self.shm, &self.subcompositor_state);
 
+        // The shadow band may have come or gone: a resting pointer is elsewhere on the surface now.
+        self.follow_window_origins();
+
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
         self.window_requests
