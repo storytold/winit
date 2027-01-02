@@ -150,6 +150,7 @@ If your PR makes notable changes to Winit's features, please update this section
 * GTK Theme Variant
 * Base window size
 * Setting the X11 parent window
+* `WindowExtWayland::exported_handle` gives the window's xdg-foreign export handle, so another process can make its window a child of this one.
 * `WindowExtX11::release_pointer_grab` lets another connection grab the pointer from a held button.
 * `platform::wayland::Clipboard::start_drag` starts a drag out of a window on Wayland.
 
